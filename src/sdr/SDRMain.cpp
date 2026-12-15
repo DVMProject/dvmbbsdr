@@ -37,7 +37,7 @@ std::string g_progExe = std::string(__EXE_NAME__);
 std::string g_iniFile = std::string(DEFAULT_CONF_FILE);
 
 bool g_foreground = false;
-bool g_killed = false;
+std::atomic<bool> g_killed(false);
 
 bool g_debug = false;
 

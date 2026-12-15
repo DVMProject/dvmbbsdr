@@ -77,7 +77,7 @@ bool Modem::open()
     */
 
     if (!Thread::runAsThread(this, threadClock))
-        return EXIT_FAILURE;
+        return false;
 
     return true;
 }
@@ -238,9 +238,9 @@ void Modem::setModemTxActive(bool active)
 
 /* Read samples queued for reception. */
 
-int Modem::readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi)
+int Modem::readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi, size_t maxSamples)
 {
-    return radio::RadioManager::instance().popChannelRxSamples(m_modemId, samples, control, rssi);
+    return radio::RadioManager::instance().popChannelRxSamples(m_modemId, samples, control, rssi, maxSamples);
 }
 
 /* Queue RF samples for IQ modulation/transmit. */
@@ -248,4 +248,9 @@ int Modem::readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi)
 void Modem::transmitRFSamples(const int16_t* samples, const uint8_t* control, size_t sampleCount)
 {
     radio::RadioManager::instance().pushChannelTxSamples(m_modemId, samples, control, sampleCount);
+}
+
+size_t Modem::getTxQueueDepth()
+{
+    return radio::RadioManager::instance().getChannelTxQueueDepth(m_modemId);
 }

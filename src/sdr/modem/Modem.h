@@ -238,9 +238,10 @@ namespace modem
          * @param samples Pointer to received sample array.
          * @param control Pointer to aligned per-sample control marks.
          * @param rssi Pointer to received per-sample RSSI values.
+         * @param maxSamples maximum number of samples to read
          * @return int Number of samples read.
          */
-        int readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi);
+        int readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi, size_t maxSamples);
         /**
          * @brief Queue RF input samples for IQ modulation/transmit shim.
          * @param samples Buffer containing samples.
@@ -248,6 +249,11 @@ namespace modem
          * @param sampleCount Number of samples in buffers.
          */
         void transmitRFSamples(const int16_t* samples, const uint8_t* control, size_t sampleCount);
+        /**
+         * @brief get the current TX sample queue depth for this modem
+         * @returns the depth of the TX sample queue
+         */
+        size_t getTxQueueDepth();
     };
 } // namespace modem
 

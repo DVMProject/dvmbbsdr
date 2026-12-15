@@ -408,7 +408,7 @@ void SerialPort::process()
         }
     }
 
-    if (m_modem->m_io.getWatchdog() >= 48000U) {
+    if (m_modem->m_io.watchdogExpired()) {
         m_ptr = 0U;
         m_len = 0U;
         m_dblFrame = false;
@@ -526,14 +526,14 @@ void SerialPort::writeP25Data(const uint8_t* data, uint16_t length)
         writeInt(1U, reply, length + 3U);
     }
     else {
-        length += 4U;
+        const uint16_t frameLen = length + 4U;
         reply[0U] = DVM_LONG_FRAME_START;
-        reply[1U] = (length >> 8U) & 0xFFU;
-        reply[2U] = (length & 0xFFU);
+        reply[1U] = (frameLen >> 8U) & 0xFFU;
+        reply[2U] = (frameLen & 0xFFU);
         reply[3U] = CMD_P25_DATA;
         ::memcpy(reply + 4U, data, length);
 
-        writeInt(1U, reply, length + 4U);
+        writeInt(1U, reply, frameLen);
     }
 }
 
@@ -1136,6 +1136,7 @@ uint8_t SerialPort::setMode(const uint8_t* data, uint8_t length)
 
 void SerialPort::setMode(DVM_STATE modemState)
 {
+    ::LogInfoEx(LOG_SERIAL, "SerialPort::setMode()", "state %u -> %u", m_modem->m_modemState, modemState);
     switch (modemState) {
     case STATE_DMR:
         if (m_modem->m_debug)

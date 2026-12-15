@@ -38,6 +38,12 @@
 namespace radio
 {
     /**
+     * @brief Struct defining a batch of retune operations to be performed during periodic status updates.
+     * This ensures we don't perform AFC retuning from inside the mutex lock and hang up the threads
+     */
+    struct RetuneBatch;
+
+    /**
      * @brief Implements the RadioManager class, which manages SDR devices and channels, including their configuration,
      * runtime state, and interaction with GNU Radio flowgraphs. The RadioManager provides methods for initializing and
      * shutting down the SDR runtime environment, configuring channels, and bridging sample queues between modem 
@@ -130,9 +136,10 @@ namespace radio
          * @param samples Pointer to popped sample vector scratch memory.
          * @param control Pointer to popped control vector scratch memory.
          * @param rssi Pointer to popped RSSI vector scratch memory.
+         * @param maxSamples maximum number of samples to pop
          * @returns int Number of samples popped.
          */
-        int popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_t*& control, uint16_t*& rssi);
+        int popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_t*& control, uint16_t*& rssi, size_t maxSamples);
 
         /**
          * @brief Helper to dequeue IQ samples from a channel's TX queue for GNU Radio.
@@ -159,6 +166,13 @@ namespace radio
          */
         bool isChannelTxActive(uint8_t modemId);
 
+        /**
+         * @brief Get the current depth of the TX queue for the channel
+         * @param modemId Modem ID for which to get the TX queue depth
+         * @returns the current queue depth for the channel
+         */
+        size_t getChannelTxQueueDepth(uint8_t modemId);
+
     private:
         /**
          * @brief Structure to hold the state of a single SDR channel, including its configuration parameters, 
@@ -183,6 +197,8 @@ namespace radio
             int32_t rxCenterOffsetHz;
             int32_t txCenterOffsetHz;
 
+            uint32_t cfgRxCenter;
+            uint32_t cfgTxCenter;
             uint32_t rxCenter;
             uint32_t txCenter;
             uint32_t assignedRxChannels;
@@ -228,6 +244,7 @@ namespace radio
             uint8_t afcKI;
             uint8_t afcKP;
             uint8_t afcRange;
+            bool afcDirty;
             double afcErrorAccum;
             double afcIntegrator;
             uint32_t afcSampleCount;
@@ -247,6 +264,13 @@ namespace radio
             uint64_t droppedRxBytes;
             uint64_t droppedTxBytes;
         };
+
+        /**
+        * @brief Internal runtime context for the RadioManager, containing GNU Radio flowgraph and block instances for each 
+        * device and channel. This structure is used to manage the state of the flowgraphs and blocks associated with each SDR 
+        * device and modem channel, allowing for dynamic reconfiguration and status monitoring. Defined in .cpp
+        */
+        struct RuntimeContext;
 
         /**
          * @brief Initializes a new instance of the RadioManager class.
@@ -298,11 +322,18 @@ namespace radio
          */
         void stopRadios();
         /**
-         * @brief Helper to apply retuning of the SDR devices based on any changes to the channel frequencies. This method is called when
-         * channel parameters are updated, and it checks if the center frequencies for any devices need to be recalculated 
-         * and applied to the GNU Radio flowgraphs. This allows for dynamic retuning of the SDR devices without needing to restart the flowgraphs.
+         * Helper for stopping the individual devices, called from stopRadios()
          */
-        void applyRetune();
+        void stopRuntime(std::unique_ptr<RuntimeContext> runtime);
+        /**
+         * @brief Helper to build a batch of retune operations to be performed during the periodic status updates
+         * @param includeCenters whether to recalculate the center frequencies for the device
+         */
+        std::unique_ptr<RetuneBatch> buildRetuneBatch(bool includeCenters);
+        /**
+         * @brief Helper for AFC-specific retuning, called from the status update thread
+         */
+        void applyAfcRetune();
 
         /**
          * @brief Helper to start the radio status publisher thread. This method initializes and starts a background thread that periodically
@@ -346,6 +377,8 @@ namespace radio
         std::mutex m_lock;
         bool m_initialized;
         bool m_debug;
+
+        std::mutex m_retuneLock;
 
         std::unordered_map<uint8_t, ChannelState> m_channels;
         std::vector<DeviceState> m_devices;

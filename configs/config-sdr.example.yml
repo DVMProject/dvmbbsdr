@@ -57,6 +57,8 @@ sdr:
     #     args: "driver=uhd,addr=192.168.10.2"
     #   Soapy LimeSDR:
     #     args: "driver=soapy,device=lime"
+    #   Soapy Pluto+
+    #     args: "soapy=0,driver=plutosdr,uri='ip:pluto1.local'"
 
     # Optional fallback values used when fields are omitted in individual devices.
     defaults:
@@ -80,6 +82,11 @@ sdr:
         # Useful to shift active channels away from SDR DC spike at center.
         #rxCenterOffsetHz: 0
         #txCenterOffsetHz: 0
+
+        # Optional fixed center frequencies, which override the center calculations
+        # RX/TX center offsets (above) are still taken into account
+        #rxCenterFreqHz: 0
+        #txCenterFreqHz: 0
 
         # Optional: publish wideband RX IQ samples to ZeroMQ for external FFT viewers.
         # Empty string disables export.
@@ -135,6 +142,10 @@ sdr:
         # Optional per-device tuning center offsets (Hz).
         #rxCenterOffsetHz: 25000
         #txCenterOffsetHz: 0
+
+        # Optional per-device fixed center frequencies (Hz)
+        #rxCenterFreqHz: 0
+        #txCenterFreqHz: 0
 
         # Gain controls (dB).
         rxGain: 30

@@ -214,7 +214,7 @@ bool SDR::readParams()
 
 #if defined(HAS_GNURADIO_ZEROMQ)
     std::string rxIqTapAddress = sdrDefaults["rxIqTapAddress"].as<std::string>("");
-    std::string runtimeStatusPubAddress = sdrConf["runtimeStatusPubAddress"].as<std::string>("");
+    std::string runtimeStatusPubAddress = sdrConf["radioStatusPubAddress"].as<std::string>("");
 #else
     if (!sdrDefaults["rxIqTapAddress"].isNone()) {
         ::LogWarning(LOG_SDR, "SDR defaults define rxIqTapAddress, but this build has no gnuradio-zeromq support");

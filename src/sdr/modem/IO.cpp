@@ -12,6 +12,7 @@
  */
 #include "modem/IO.h"
 #include "modem/Modem.h"
+#include "modem/arm_math.h"
 #include "radio/RadioManager.h"
 #include "common/Log.h"
 
@@ -30,9 +31,9 @@ using namespace modem;
 
 #define RX_RF_REPORT_INTERVAL_MS 1000U
 
-#define TX_FRAME_SAMPLES 720U      // 30 ms at 24 kHz modem sample rate
-#define TX_FRAME_SLEEP_US 30000U   // pace one TX frame in real
-#define TX_HANG_MS 250U            // hold TX across short producer gaps
+#define TX_FRAME_SAMPLES 720U                           // 30 ms at 24 kHz modem sample rate
+#define TX_QUEUE_TARGET_SAMPLES (TX_FRAME_SAMPLES * 2U) // target TX buffer size in samples, ~60ms
+#define TX_HANG_MS 250U                                 // hold TX across short producer gaps
 
 #define RX_DEBUG_LOG_INTERVAL_MS 500U
 
@@ -143,6 +144,10 @@ IO::IO(modem::Modem* modem, bool debug) :
     m_rxRfLastReportMs(0U),
     m_rxRfBytes(0U),
     m_rxRfBursts(0U),
+    m_lastRxDebugLogMs(0),
+    m_lastRxDrainLimitLogMs(0),
+    m_lastRxBudgetUpdateMs(0),
+    m_rxSampleBudget(0),
     m_cosPrev(false),
     m_cosInt(false),
     m_pttPrev(false),
@@ -226,6 +231,8 @@ void IO::start()
 
     m_started = true;
 
+    m_lastHostPollMs = monotonicMs();
+
     setMode();
 }
 
@@ -233,40 +240,45 @@ void IO::start()
 
 void IO::process()
 {
-    static uint64_t lastRxDebugLogMs = 0U;
-    static uint64_t lastRxDrainLimitLogMs = 0U;
-    static uint64_t lastRxBudgetUpdateMs = 0U;
-    static uint32_t rxSampleBudget = 0U;
-
     if (m_started) {
         // Two seconds timeout
-        if (m_watchdog >= 48000U) {
+        if (watchdogExpired()) {
             if (m_modem->m_modemState == STATE_DMR || m_modem->m_modemState == STATE_P25 || m_modem->m_modemState == STATE_NXDN) {
                 if (m_modem->m_modemState == STATE_DMR && m_modem->m_tx)
                     m_modem->m_dmrTX.setStart(false);
+                ::LogInfoEx(LOG_SERIAL, "IO::process()", "state %u -> %u", m_modem->m_modemState, STATE_IDLE);
                 m_modem->m_modemState = STATE_IDLE;
                 setMode();
             }
 
-            m_watchdog = 0U;
+            resetWatchdog();
         }
     }
     else {
         return;
     }
 
+    // Check if RX samples are available
+    auto rxAvailable = [this]() -> uint16_t {
+        ::pthread_mutex_lock(&m_rxLock);
+        const uint16_t n = m_rxBuffer.getData();
+        ::pthread_mutex_unlock(&m_rxLock);
+        return n;
+    };
+
     // use the COS line to lockout the modem
     if (m_modem->m_cosLockoutEnable) {
         m_lockout = getCOSInt();
     }
 
-    // Deassert TX based on the ring buffer being empty plus a hang guard.
-    // m_audioBufTx is an internal staging area and may hold a partial frame
-    // that can never reach TX_FRAME_SAMPLES once the host stops writing;
-    // using it to gate the deassert decision causes TX to stay active forever.
+    // We have a pending TX if our TX buffer has samples
     bool hasPendingTxRing = false;
+    // We have a staged TX if the modem has samples to give us
+    bool hasStagedTx = false;
+    // Lock and check both
     ::pthread_mutex_lock(&m_txLock);
     hasPendingTxRing = (m_txBuffer.getData() > 0U);
+    hasStagedTx = !m_audioBufTx.empty();
     ::pthread_mutex_unlock(&m_txLock);
 
     if (m_modem->m_tx) {
@@ -275,17 +287,24 @@ void IO::process()
             const bool txHangExpired = (m_txLastActivityMs == 0U) || ((nowMs - m_txLastActivityMs) >= TX_HANG_MS);
 
             if (txHangExpired) {
-                // flush any partial staging frame so txThreadHelper stops spinning.
-                ::pthread_mutex_lock(&m_txLock);
-                m_audioBufTx.clear();
-                ::pthread_mutex_unlock(&m_txLock);
-
-                m_modem->m_tx = false;
-                m_modem->setModemTxActive(false);
-
-                if (m_debug)
-                    ::LogDebugEx(LOG_SDR, "IO::process()", "no Tx data, TX OFF");
-                setPTTInt(m_pttInvert ? true : false);
+                // Zero-pad and send the last partial frame instead of discarding it
+                if (hasStagedTx) {
+                    ::pthread_mutex_lock(&m_txLock);
+                    m_audioBufTx.resize(TX_FRAME_SAMPLES, 0);
+                    m_controlBufTx.resize(TX_FRAME_SAMPLES, MARK_NONE);
+                    m_modem->transmitRFSamples(reinterpret_cast<const int16_t*>(m_audioBufTx.data()), m_controlBufTx.data(), TX_FRAME_SAMPLES);
+                    m_audioBufTx.clear();
+                    m_controlBufTx.clear();
+                    ::pthread_mutex_unlock(&m_txLock);
+                }
+                else if (m_modem->getTxQueueDepth() == 0U) {
+                    // Everything has been played out, so reset it
+                    m_modem->m_tx = false;
+                    m_modem->setModemTxActive(false);
+                    if (m_debug)
+                        ::LogDebugEx(LOG_SDR, "IO::process()", "no Tx data, TX OFF");
+                    setPTTInt(m_pttInvert ? true : false);
+                }
             }
         }
     } else {
@@ -293,31 +312,42 @@ void IO::process()
     }
 
     const uint64_t nowBudgetMs = monotonicMs();
-    if (lastRxBudgetUpdateMs == 0U)
-        lastRxBudgetUpdateMs = nowBudgetMs;
+    if (m_lastRxBudgetUpdateMs == 0U)
+        m_lastRxBudgetUpdateMs = nowBudgetMs;
 
-    uint64_t elapsedMs = nowBudgetMs - lastRxBudgetUpdateMs;
-    lastRxBudgetUpdateMs = nowBudgetMs;
+    uint64_t elapsedMs = nowBudgetMs - m_lastRxBudgetUpdateMs;
+    m_lastRxBudgetUpdateMs = nowBudgetMs;
     if (elapsedMs > 100U)
         elapsedMs = 100U;
 
-    rxSampleBudget += static_cast<uint32_t>(elapsedMs * (RX_MODEM_SAMPLE_RATE / 1000U));
-    if (rxSampleBudget > RX_SAMPLE_BUDGET_MAX)
-        rxSampleBudget = RX_SAMPLE_BUDGET_MAX;
+    m_rxSampleBudget += static_cast<uint32_t>(elapsedMs * (RX_MODEM_SAMPLE_RATE / 1000U));
+    if (m_rxSampleBudget > RX_SAMPLE_BUDGET_MAX)
+        m_rxSampleBudget = RX_SAMPLE_BUDGET_MAX;
 
     uint32_t drainedBlocks = 0U;
-    for (; drainedBlocks < RX_MAX_BLOCKS_PER_PROCESS && rxSampleBudget >= RX_BLOCK_SIZE && m_rxBuffer.getData() >= RX_BLOCK_SIZE;
+    for (; drainedBlocks < RX_MAX_BLOCKS_PER_PROCESS && m_rxSampleBudget >= RX_BLOCK_SIZE && m_rxBuffer.getData() >= RX_BLOCK_SIZE;
         drainedBlocks++) {
-        rxSampleBudget -= RX_BLOCK_SIZE;
+        m_rxSampleBudget -= RX_BLOCK_SIZE;
 
-        q15_t samples[RX_BLOCK_SIZE];
+        q15_t raw[RX_BLOCK_SIZE];
         uint8_t control[RX_BLOCK_SIZE];
         uint16_t rssi[RX_BLOCK_SIZE];
 
+        // Pull the whole RX sample block under one mutex lock
+        ::pthread_mutex_lock(&m_rxLock);
         for (uint16_t i = 0U; i < RX_BLOCK_SIZE; i++) {
-            q15_t sample = 0;
-            m_rxBuffer.get(sample, control[i]);
+            raw[i] = 0;
+            control[i] = MARK_NONE;
+            rssi[i] = 0U;
+            m_rxBuffer.get(raw[i], control[i]);
             m_rssiBuffer.get(rssi[i]);
+        }
+        ::pthread_mutex_unlock(&m_rxLock);
+
+        // Copy samples after we unlock
+        q15_t samples[RX_BLOCK_SIZE];
+        for (uint16_t i = 0U; i < RX_BLOCK_SIZE; i++) {
+            const q15_t sample = raw[i];
 
             // Detect ADC overflow.
             if (m_detect && (sample == 0U || sample == 4095U))
@@ -328,8 +358,8 @@ void IO::process()
 
             if (m_debug && rssi[i] > 1024) {
                 const uint64_t nowMs = monotonicMs();
-                if (lastRxDebugLogMs == 0U || (nowMs - lastRxDebugLogMs) >= RX_DEBUG_LOG_INTERVAL_MS) {
-                    lastRxDebugLogMs = nowMs;
+                if (m_lastRxDebugLogMs == 0U || (nowMs - m_lastRxDebugLogMs) >= RX_DEBUG_LOG_INTERVAL_MS) {
+                    m_lastRxDebugLogMs = nowMs;
                     ::LogDebugEx(LOG_SDR, "IO::interruptRx()", "Modem %u (%s) RX SAMPLE, sample = %d, scaled = %d, control = %u, rssi = %u, rxLvlQ15 = %d",
                         m_modem->m_modemId, m_modem->m_modemPty.c_str(), sample, samples[i], control[i], rssi[i], m_rxLevel);
                 }
@@ -473,12 +503,12 @@ void IO::process()
         }
     }
 
-    if (m_debug && (drainedBlocks >= RX_MAX_BLOCKS_PER_PROCESS || (m_rxBuffer.getData() >= RX_BLOCK_SIZE && rxSampleBudget < RX_BLOCK_SIZE))) {
+    if (m_debug && (drainedBlocks >= RX_MAX_BLOCKS_PER_PROCESS || (rxAvailable() >= RX_BLOCK_SIZE && m_rxSampleBudget < RX_BLOCK_SIZE))) {
         const uint64_t nowMs = monotonicMs();
-        if (lastRxDrainLimitLogMs == 0U || (nowMs - lastRxDrainLimitLogMs) >= 1000U) {
-            lastRxDrainLimitLogMs = nowMs;
+        if (m_lastRxDrainLimitLogMs == 0U || (nowMs - m_lastRxDrainLimitLogMs) >= 1000U) {
+            m_lastRxDrainLimitLogMs = nowMs;
             ::LogDebugEx(LOG_SDR, "IO::process()", "Modem %u (%s) RX drain limited, drainedBlocks = %u, budgetSamples = %u, pendingSamples = %u",
-                m_modem->m_modemId, m_modem->m_modemPty.c_str(), drainedBlocks, rxSampleBudget, m_rxBuffer.getData());
+                m_modem->m_modemId, m_modem->m_modemPty.c_str(), drainedBlocks, m_rxSampleBudget, rxAvailable());
         }
     }
 }
@@ -742,6 +772,13 @@ uint32_t IO::getWatchdog()
     return m_watchdog;
 }
 
+/* Helper to check if the watchdog has expired */
+
+bool IO::watchdogExpired()
+{
+    return m_lastHostPollMs != 0U && (monotonicMs() - m_lastHostPollMs) >= 2000U;
+}
+
 /* Gets the CPU type the firmware is running on. */
 
 uint8_t IO::getCPU() const
@@ -909,7 +946,6 @@ void IO::interrupt()
 
     ::pthread_mutex_lock(&m_txLock);
     while (m_txBuffer.get(sample, control)) {
-        // FM mode: stage real samples and emit fixed-size frames at modem cadence.
         m_audioBufTx.push_back(static_cast<short>(sample));
         m_controlBufTx.push_back(control);
 
@@ -920,24 +956,15 @@ void IO::interrupt()
             m_audioBufTx.erase(m_audioBufTx.begin(), m_audioBufTx.begin() + TX_FRAME_SAMPLES);
             m_controlBufTx.erase(m_controlBufTx.begin(), m_controlBufTx.begin() + TX_FRAME_SAMPLES);
             ::pthread_mutex_unlock(&m_txLock);
-            ::usleep(9600 * 3); // 9.6k baud for 30ms of samples to pace the modem correctly; TODO: replace with a more robust scheduler/timer mechanism
+            // Wait while the queue is emptied to our target
+            while (!m_abort && m_modem->getTxQueueDepth() > TX_QUEUE_TARGET_SAMPLES)
+                // Sleep 1ms
+                ::usleep(1000U);
+            // Lock again
             ::pthread_mutex_lock(&m_txLock);
         }
     }
-/*
-    // Ring buffer is now empty. If a partial frame remains in the staging buffer,
-    // zero-pad it to TX_FRAME_SAMPLES and flush it so it is never left stranded.
-    // Silence padding produces a clean end-of-burst tail for the FM modulator chain.
-    if (!m_audioBufTx.empty()) {
-        m_audioBufTx.resize(TX_FRAME_SAMPLES, 0);
-        m_modem->transmitFMSamples(reinterpret_cast<const uint8_t*>(m_audioBufTx.data()),
-            TX_FRAME_SAMPLES * sizeof(short));
-        m_audioBufTx.clear();
-    }
-*/
     ::pthread_mutex_unlock(&m_txLock);
-
-    sample = 0;
     m_watchdog++;
 }
 
@@ -991,14 +1018,24 @@ void IO::logRxRfSamples(uint32_t bytes, bool iqMode)
 
 /*  */
 
-void IO::interruptRx()
+bool IO::interruptRx()
 {
     int16_t* samples = nullptr;
     uint8_t* controls = nullptr;
     uint16_t* rssi = nullptr;
-    int count = m_modem->readRFSamples(samples, controls, rssi);
+
+    // Ensure we only pop as many samples as we can fit in the buffer
+    ::pthread_mutex_lock(&m_rxLock);
+    const uint16_t rxBufferSpace = m_rxBuffer.getSpace();
+    ::pthread_mutex_unlock(&m_rxLock);
+
+    // Return if we have no space
+    if (rxBufferSpace == 0U)
+        return false;
+
+    int count = m_modem->readRFSamples(samples, controls, rssi, rxBufferSpace);
     if (count < 1 || samples == nullptr) {
-        return;
+        return false;
     }
 
     if (m_debug)
@@ -1014,6 +1051,9 @@ void IO::interruptRx()
         m_rssiBuffer.put(sampleRssi);
     }
     ::pthread_mutex_unlock(&m_rxLock);
+
+    // We moved samples
+    return true;
 }
 
 /*  */
@@ -1022,8 +1062,10 @@ void* IO::rxThreadHelper(void* arg)
 {
     IO* p = (IO*)arg;
 
-    while (!p->m_abort)
-        p->interruptRx();
-
+    while (!p->m_abort) {
+        // If we didn't retrieve any samples, sleep for 500us to prevent excessive CPU usage
+        if (!p->interruptRx())
+            ::usleep(500);
+    }
     return NULL;
 }

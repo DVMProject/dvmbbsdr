@@ -220,6 +220,10 @@ namespace modem
          * @returns uint32_t 
          */
         uint32_t getWatchdog();
+        /**
+         * @brief Helper to check if the watchdog has expired
+         */
+        bool watchdogExpired();
 
         /**
          * @brief Gets the CPU type the firmware is running on.
@@ -325,6 +329,15 @@ namespace modem
         uint32_t m_rxRfBytes;
         uint32_t m_rxRfBursts;
 
+        // Timestamps
+        uint64_t m_lastRxDebugLogMs;
+        uint64_t m_lastRxDrainLimitLogMs;
+        uint64_t m_lastRxBudgetUpdateMs;
+        uint64_t m_lastHostPollMs;
+
+        // Current free count of samples in the RX buffer
+        uint32_t m_rxSampleBudget;
+
         bool m_cosPrev;
         bool m_cosInt;
 
@@ -412,9 +425,10 @@ namespace modem
 
         /**
          * @brief 
-         * @param interruptRx 
+         * @param interruptRx
+         * @returns true if samples were retrieved
          */
-        void interruptRx();
+        bool interruptRx();
         /**
          * @brief 
          * @param arg 

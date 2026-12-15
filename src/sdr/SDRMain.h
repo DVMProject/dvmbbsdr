@@ -18,6 +18,7 @@
 
 #include "Defines.h"
 
+#include <atomic>
 #include <string>
 
 // ---------------------------------------------------------------------------
@@ -34,7 +35,7 @@ extern std::string g_iniFile;
 /** @brief (Global) Flag indicating foreground operation. */
 extern bool g_foreground;
 /** @brief (Global) Flag indicating the FNE should stop immediately. */
-extern bool g_killed;
+extern std::atomic<bool> g_killed;
 /** @brief (Global) Flag indicating debug mode. */
 extern bool g_debug;
 

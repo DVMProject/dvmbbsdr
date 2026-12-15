@@ -22,6 +22,8 @@
 
 #include <SoapySDR/Device.hpp>
 #include <SoapySDR/Logger.hpp>
+#include <memory>
+#include <utility>
 
 #if defined(HAS_GNURADIO_ZEROMQ)
 #include <zmq.h>
@@ -63,6 +65,10 @@ using namespace radio;
 #define RX_RSSI_SCALE 100000000.0f
 #define RX_DISCRIMINATOR_BASELINE 1.5f  // Bridge-only gain trim for I/Q discriminator drive into modem RX path
 
+#define AFC_UPDATE_SAMPLES 38400U
+#define AFC_DEADBAND_HZ 50.0
+#define AFC_CARRIER_MIN_RSSI 2000.0f
+
 #define TX_FM_DEVIATION 550000
 
 #define CONTROL_DELAY_SAMPLES 96U
@@ -73,6 +79,30 @@ using namespace radio;
 #define IQ_TAP_MODEM_TOPIC_PREFIX "modem-iq-"
 
 #define RADIO_STATUS_TOPIC_FIXED "radio-state"
+
+// ---------------------------------------------------------------------------
+//  Struct Definitions and helpers
+// ---------------------------------------------------------------------------
+
+/* Struct defining a batch of retune operations to be performed during periodic status updates */
+
+struct radio::RetuneBatch {
+    std::vector<std::pair<osmosdr::source::sptr, double>> sources;
+    std::vector<std::pair<osmosdr::sink::sptr, double>> sinks;
+    std::vector<std::pair<gr::filter::freq_xlating_fir_filter_ccf::sptr, double>> xlates;
+    std::vector<std::pair<gr::blocks::rotator_cc::sptr, double>> rotators;
+};
+
+/**
+ * @brief Apply the individual frequency tunes inside of a retune batch
+ */
+static void runRetuneBatch(const RetuneBatch& batch)
+{
+    for (const auto& source : batch.sources)    source.first->set_center_freq(source.second);
+    for (const auto& sink : batch.sinks)    sink.first->set_center_freq(sink.second);
+    for (const auto& xlate : batch.xlates)   xlate.first->set_center_freq(xlate.second);
+    for (const auto& rotator : batch.rotators) rotator.first->set_phase_inc(rotator.second);
+}
 
 // ---------------------------------------------------------------------------
 //  Global Functions
@@ -114,6 +144,27 @@ uint32_t applyCenterOffsetHz(uint64_t baseHz, int32_t offsetHz)
         adjusted = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
 
     return static_cast<uint32_t>(adjusted);
+}
+
+/**
+ * @brief Keeps the current LO center while every active channel still fits inside the usable span,
+ * otherwise re-centers on the channel midpoint.
+ * @param current Current center frequency in Hz
+ * @param minHz minimum tunable frequency in Hz
+ * @param maxHz maximum tunable frequency in Hz
+ * @param offsetHz frequency offset in Hz to apply to the base frequency calculated
+ * @param sampleRate samplerate in Hz, used to calculate nyquist boundaries
+ */
+uint32_t chooseCenter(uint32_t current, uint32_t minHz, uint32_t maxHz, int32_t offsetHz, double sampleRate)
+{
+    const double halfSpan = sampleRate * 0.4;   // leaves a 10% guard at each Nyquist edge
+    if (current > 0U &&
+        static_cast<double>(minHz) >= static_cast<double>(current) - halfSpan &&
+        static_cast<double>(maxHz) <= static_cast<double>(current) + halfSpan)
+        return current;
+
+    const uint64_t mid = (static_cast<uint64_t>(minHz) + static_cast<uint64_t>(maxHz)) / 2ULL;
+    return applyCenterOffsetHz(mid, offsetHz);
 }
 
 /**
@@ -587,11 +638,8 @@ private:
 //  Structure Definition
 // ---------------------------------------------------------------------------
 
-/**
- * @brief Internal runtime context for the RadioManager, containing GNU Radio flowgraph and block instances for each 
- * device and channel. This structure is used to manage the state of the flowgraphs and blocks associated with each SDR 
- * device and modem channel, allowing for dynamic reconfiguration and status monitoring.
- */
+/* Internal runtime context for the RadioManager */
+
 struct RadioManager::RuntimeContext {
     /**
      * @brief Runtime state for a single SDR device, including its GNU Radio flowgraph, source and sink blocks, and channel
@@ -616,11 +664,14 @@ struct RadioManager::RuntimeContext {
         std::vector<gr::basic_block_sptr> keepAlive;
         bool started;
 
+        uint32_t appliedRxCenter;
+        uint32_t appliedTxCenter;
+
         /**
          * @brief Initializes a new instance of the DeviceRuntime structure with default values. The flowgraph and blocks
          * are not created or started in the constructor, as they will be set up later based on the device configuration.
          */
-        DeviceRuntime() : tb(), source(), sink(), channels(), keepAlive(), started(false)
+        DeviceRuntime() : tb(), source(), sink(), channels(), keepAlive(), started(false), appliedRxCenter(0U), appliedTxCenter(0U)
         {
             /* stub */
         }
@@ -671,10 +722,16 @@ void RadioManager::shutdown()
 {
     stopRadioStatusPublisher();
 
+    std::unique_ptr<RuntimeContext> runtime;
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        runtime = std::move(m_runtime);
+    }
+
+    // GNU Radio work() threads take m_lock, so it must NOT be held while joining them
+    stopRuntime(std::move(runtime));
+
     std::lock_guard<std::mutex> lock(m_lock);
-
-    stopRadios();
-
     m_channels.clear();
     m_devices.clear();
     m_radioStatusPubAddress.clear();
@@ -704,29 +761,25 @@ void RadioManager::setChannelPolarity(uint8_t modemId, bool rxInvert, bool txInv
 
 void RadioManager::setChannelParams(uint8_t modemId, uint32_t rxFreq, uint32_t txFreq, uint8_t rfPower)
 {
-    std::lock_guard<std::mutex> lock(m_lock);
 
-    ChannelState& ch = ensureChannel(modemId);
+    std::lock_guard<std::mutex> retuneGuard(m_retuneLock);
 
-    // Auto-detect host-applied RX-only fine offset steps (e.g. +6000 Hz test workflow)
-    // and compensate them in the channelizer so the I/Q discriminator stays near zero-CFO.
-    if (ch.rxFreq != 0U && ch.txFreq == txFreq) {
-        const int64_t deltaRx = static_cast<int64_t>(rxFreq) - static_cast<int64_t>(ch.rxFreq);
-        if (std::llabs(deltaRx) > 0LL && std::llabs(deltaRx) <= 20000LL) {
-            ch.rxHostFreqOffsetCompHz = static_cast<int32_t>(deltaRx);
-            if (m_debug) {
-                ::LogInfoEx(LOG_SDR, "Modem %u host RX offset compensation update, deltaHz = %d",
-                    static_cast<unsigned>(modemId), ch.rxHostFreqOffsetCompHz);
-            }
-        }
+    std::unique_ptr<RetuneBatch> batch;
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+
+        ChannelState& ch = ensureChannel(modemId);
+        ch.rxFreq = rxFreq;
+        ch.txFreq = txFreq;
+        ch.rfPower = rfPower;
+
+        recomputeDeviceCenters();
+        batch = buildRetuneBatch(true);
     }
 
-    ch.rxFreq = rxFreq;
-    ch.txFreq = txFreq;
-    ch.rfPower = rfPower;
-
-    recomputeDeviceCenters();
-    applyRetune();
+    // hardware/filter updates run WITHOUT m_lock so the flowgraph keeps flowing
+    if (batch)
+        runRetuneBatch(*batch);
 }
 
 /* Helper to set AFC state for a specific modem channel. */
@@ -736,10 +789,11 @@ void RadioManager::setChannelAFC(uint8_t modemId, bool enable, uint8_t afcKI, ui
     std::lock_guard<std::mutex> lock(m_lock);
 
     ChannelState& ch = ensureChannel(modemId);
-    ch.afcEnable = enable || (afcRange > 0U);
+    ch.afcEnable = enable;
     ch.afcKI = afcKI;
     ch.afcKP = afcKP;
     ch.afcRange = afcRange;
+    ch.afcDirty = false;
     ch.afcErrorAccum = 0.0;
     ch.afcIntegrator = 0.0;
     ch.afcSampleCount = 0U;
@@ -757,7 +811,13 @@ void RadioManager::setChannelTxActive(uint8_t modemId, bool active)
 {
     std::lock_guard<std::mutex> lock(m_lock);
     ChannelState& ch = ensureChannel(modemId);
-    ch.txActive = active;
+    // If we went from active -> not active, we clear the TX queue
+    if (ch.txActive && !active) {
+        ch.txSampleQueue.clear();
+        ch.txControlQueue.clear();
+    }
+    // Store the new state
+    ch.txActive = active; 
 }
 
 /* Helper to push samples to a channel's TX queue. */
@@ -784,7 +844,7 @@ void RadioManager::pushChannelTxSamples(uint8_t modemId, const int16_t* samples,
 
 /* Helper to pop samples from a channel's RX queue. */
 
-int RadioManager::popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_t*& control, uint16_t*& rssi)
+int RadioManager::popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_t*& control, uint16_t*& rssi, size_t maxSamples)
 {
     samples = nullptr;
     control = nullptr;
@@ -795,7 +855,8 @@ int RadioManager::popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_
     if (ch.rxSampleQueue.empty())
         return 0;
 
-    const size_t count = std::min(ch.rxSampleQueue.size(), static_cast<size_t>(RX_POP_BURST_SAMPLES));
+    // Get miminum of the current queue size, RX_POP_BURST_SAMPLES, or the provided max sample cap
+    const size_t count = std::min({ch.rxSampleQueue.size(), static_cast<size_t>(RX_POP_BURST_SAMPLES), maxSamples });
     if (count == 0U)
         return 0;
 
@@ -856,7 +917,7 @@ size_t RadioManager::dequeueChannelTxIqSamples(uint8_t modemId, std::complex<flo
             ch.delayedControl.pop_front();
         }
 
-        ch.txPhase += static_cast<uint32_t>(static_cast<int32_t>(txSample) * TX_FM_DEVIATION);
+        ch.txPhase += static_cast<uint32_t>(static_cast<int64_t>(txSample) * TX_FM_DEVIATION);
         const float ph = static_cast<float>(ch.txPhase) * static_cast<float>(M_PI / 0x80000000UL);
         dst[i] = std::polar(1.0f, ph);
     }
@@ -912,56 +973,47 @@ void RadioManager::enqueueChannelRxIqSamples(uint8_t modemId, const std::complex
         ch.rxDiscrDcEstimate += RX_DISCRIMINATOR_DC_ALPHA * (discrOutF - ch.rxDiscrDcEstimate);
         const long discrOut = static_cast<long>(std::lround(discrOutF - ch.rxDiscrDcEstimate));
 
-        if (ch.afcEnable) {
-            ch.afcErrorAccum += static_cast<double>(discrOut);
+        // Calculate raw RSSI first so we can skip AFC if we're below the threshold
+        const float rawRssiFloat = RX_RSSI_SCALE * std::norm(iq);
+
+        if (ch.afcEnable && rawRssiFloat >= AFC_CARRIER_MIN_RSSI) {
+            // We accumulate AFC error using the pre-DC removed discriminator signal
+            ch.afcErrorAccum += static_cast<double>(discrOutF);
             ch.afcSampleCount++;
 
-            constexpr uint32_t AFC_UPDATE_SAMPLES = 38400U;
             if (ch.afcSampleCount >= AFC_UPDATE_SAMPLES) {
                 const double avgDiscr = ch.afcErrorAccum / static_cast<double>(ch.afcSampleCount);
+                ch.afcErrorAccum = 0.0;
+                ch.afcSampleCount = 0U;
+
                 const double hzPerDiscr = static_cast<double>(C4FM_DEVIATION_HZ) /
                     (static_cast<double>(RX_DISCRIMINATOR_TARGET_PEAK) * static_cast<double>(RX_DISCRIMINATOR_BASELINE));
                 const double freqErrHz = avgDiscr * hzPerDiscr;
-                const double afcRangeHz = std::max(100.0, static_cast<double>(ch.afcRange) * 1000.0);
-                const double pGain = static_cast<double>(std::max<uint8_t>(1U, ch.afcKP)) / 32.0;
-                const double iGain = static_cast<double>(ch.afcKI) / 2048.0;
 
-                if (std::abs(freqErrHz) < 50.0) {
-                    ch.afcErrorAccum = 0.0;
-                    ch.afcSampleCount = 0U;
-                    return;
+                if (std::abs(freqErrHz) >= AFC_DEADBAND_HZ) {
+                    const double afcRangeHz = std::max(100.0, static_cast<double>(ch.afcRange) * 1000.0);
+                    const double pGain = static_cast<double>(std::max<uint8_t>(1U, ch.afcKP)) / 32.0;
+                    const double iGain = static_cast<double>(ch.afcKI) / 2048.0;
+
+                    ch.afcIntegrator = std::max(-afcRangeHz, std::min(afcRangeHz, ch.afcIntegrator + freqErrHz));
+
+                    double correctionHz = (freqErrHz * pGain) + (ch.afcIntegrator * iGain);
+                    correctionHz = std::max(-afcRangeHz, std::min(afcRangeHz, correctionHz));
+
+                    double steppedCorrectionHz = std::max(-50.0, std::min(50.0, correctionHz * 0.0625));
+                    const int32_t afcStep = static_cast<int32_t>(std::lround(steppedCorrectionHz));
+
+                    // xlate center = nominal - rxAfcOffsetHz. A carrier ABOVE nominal needs the center to move UP,
+                    // so the offset accumulates the NEGATIVE of the step.
+                    const int32_t rangeLimit = static_cast<int32_t>(std::lround(afcRangeHz));
+                    ch.rxAfcOffsetHz = std::max(-rangeLimit, std::min(rangeLimit, ch.rxAfcOffsetHz - afcStep));
+                    ch.afcDirty = true;
+
+                    if (m_debug) {
+                        ::LogInfoEx(LOG_SDR, "Modem %u AFC update, avgDiscr = %0.3f, freqErrHz = %0.3f, corrHz = %0.3f, newOffsetHz = %d",
+                            static_cast<unsigned>(modemId), avgDiscr, freqErrHz, correctionHz, ch.rxAfcOffsetHz);
+                    }
                 }
-
-                ch.afcIntegrator += freqErrHz;
-                if (ch.afcIntegrator > afcRangeHz)
-                    ch.afcIntegrator = afcRangeHz;
-                else if (ch.afcIntegrator < -afcRangeHz)
-                    ch.afcIntegrator = -afcRangeHz;
-
-                double correctionHz = (freqErrHz * pGain) + (ch.afcIntegrator * iGain);
-                if (correctionHz > afcRangeHz)
-                    correctionHz = afcRangeHz;
-                else if (correctionHz < -afcRangeHz)
-                    correctionHz = -afcRangeHz;
-
-                double steppedCorrectionHz = correctionHz * 0.0625;
-                if (steppedCorrectionHz > 50.0)
-                    steppedCorrectionHz = 50.0;
-                else if (steppedCorrectionHz < -50.0)
-                    steppedCorrectionHz = -50.0;
-
-                const int32_t afcStep = static_cast<int32_t>(std::lround(steppedCorrectionHz));
-                const int32_t nextOffset = ch.rxAfcOffsetHz + afcStep;
-                const int32_t rangeLimit = static_cast<int32_t>(std::lround(afcRangeHz));
-                ch.rxAfcOffsetHz = std::max(-rangeLimit, std::min(rangeLimit, nextOffset));
-
-                if (m_debug) {
-                    ::LogInfoEx(LOG_SDR, "Modem %u AFC update, avgDiscr = %0.3f, freqErrHz = %0.3f, corrHz = %0.3f, newOffsetHz = %d",
-                        static_cast<unsigned>(modemId), avgDiscr, freqErrHz, correctionHz, ch.rxAfcOffsetHz);
-                }
-
-                ch.afcErrorAccum = 0.0;
-                ch.afcSampleCount = 0U;
             }
         }
 
@@ -985,7 +1037,6 @@ void RadioManager::enqueueChannelRxIqSamples(uint8_t modemId, const std::complex
             ch.rxControlDeferredSamples++;
         }
 
-        const float rawRssiFloat = RX_RSSI_SCALE * std::norm(iq);
         if (rawRssiFloat > 65535.0f || rawRssiFloat < 0.0f)
             ch.rxRssiClampSamples++;
         const float rawRssiNonNegative = std::max(rawRssiFloat, 0.0f);
@@ -1093,6 +1144,7 @@ RadioManager::ChannelState& RadioManager::ensureChannel(uint8_t modemId)
     ch.afcKI = 0U;
     ch.afcKP = 0U;
     ch.afcRange = 0U;
+    ch.afcDirty = false;
     ch.afcErrorAccum = 0.0;
     ch.afcIntegrator = 0.0;
     ch.afcSampleCount = 0U;
@@ -1114,6 +1166,18 @@ RadioManager::ChannelState& RadioManager::ensureChannel(uint8_t modemId)
     return result.first->second;
 }
 
+/* Get the current depth of the TX queue for the channel */
+
+size_t RadioManager::getChannelTxQueueDepth(uint8_t modemId)
+{
+    // Get the lock
+    std::lock_guard<std::mutex> lock(m_lock);
+    // Ensure we have a channel
+    ChannelState& ch = ensureChannel(modemId);
+    // Return the TX queue size
+    return ch.txSampleQueue.size();
+}
+
 /* Helper to parse the SDR configuration from a YAML node. */
 
 bool RadioManager::parseConfig(yaml::Node& conf)
@@ -1133,6 +1197,8 @@ bool RadioManager::parseConfig(yaml::Node& conf)
     const std::string defaultRxAntenna = defaults["rxAntenna"].as<std::string>("");
     const std::string defaultTxAntenna = defaults["txAntenna"].as<std::string>("");
     const std::string defaultRxIqTapAddress = defaults["rxIqTapAddress"].as<std::string>("");
+    const uint32_t defaultRxCenterFreqHz = defaults["rxCenterFreqHz"].as<uint32_t>(0U);
+    const uint32_t defaultTxCenterFreqHz = defaults["txCenterFreqHz"].as<uint32_t>(0U);
     const int defaultRxCenterOffsetHz = defaults["rxCenterOffsetHz"].as<int>(0);
     const int defaultTxCenterOffsetHz = defaults["txCenterOffsetHz"].as<int>(0);
 
@@ -1153,6 +1219,8 @@ bool RadioManager::parseConfig(yaml::Node& conf)
         def.txAntenna = defaultTxAntenna;
         def.canTx = true;
         def.rxIqTapAddress = defaultRxIqTapAddress;
+        def.cfgRxCenter = defaultRxCenterFreqHz;
+        def.cfgTxCenter = defaultTxCenterFreqHz;
         def.rxCenterOffsetHz = defaultRxCenterOffsetHz;
         def.txCenterOffsetHz = defaultTxCenterOffsetHz;
         def.rxCenter = 0U;
@@ -1178,6 +1246,8 @@ bool RadioManager::parseConfig(yaml::Node& conf)
             state.txAntenna = dev["txAntenna"].as<std::string>(defaultTxAntenna);
             state.canTx = parseCanTx(state.args);
             state.rxIqTapAddress = dev["rxIqTapAddress"].as<std::string>(defaultRxIqTapAddress);
+            state.cfgRxCenter = dev["rxCenterFreqHz"].as<uint32_t>(defaultRxCenterFreqHz);
+            state.cfgTxCenter = dev["txCenterFreqHz"].as<uint32_t>(defaultTxCenterFreqHz);
             state.rxCenterOffsetHz = dev["rxCenterOffsetHz"].as<int>(defaultRxCenterOffsetHz);
             state.txCenterOffsetHz = dev["txCenterOffsetHz"].as<int>(defaultTxCenterOffsetHz);
             state.rxCenter = 0U;
@@ -1260,21 +1330,33 @@ void RadioManager::recomputeDeviceCenters()
             }
         }
 
-        dev.rxCenter = 0U;
-        dev.txCenter = 0U;
+        // If we have a static RX freq configured, tune to that
+        if (dev.cfgRxCenter > 0U)
+            dev.rxCenter = applyCenterOffsetHz(dev.cfgRxCenter, dev.rxCenterOffsetHz);
+        // Otherwise, calculate a new RX center frequency
+        else if (dev.assignedRxChannels > 0U)
+            dev.rxCenter = chooseCenter(dev.rxCenter, rxMin, rxMax, dev.rxCenterOffsetHz, dev.sampleRate);
+        
+        // Do the same check for TX frequency
+        if (dev.cfgTxCenter > 0U)
+            dev.txCenter = applyCenterOffsetHz(dev.cfgTxCenter, dev.txCenterOffsetHz);
+        else if (dev.assignedTxChannels > 0U)
+            dev.txCenter = chooseCenter(dev.txCenter, txMin, txMax, dev.txCenterOffsetHz, dev.sampleRate);
 
-        if (dev.assignedRxChannels > 0U) {
-            const uint64_t avg = (static_cast<uint64_t>(rxMin) + static_cast<uint64_t>(rxMax)) / 2ULL;
-            dev.rxCenter = applyCenterOffsetHz(avg, dev.rxCenterOffsetHz);
+        // Throw an error if the channels don't fit in our new frequencies
+        const double halfSpan = dev.sampleRate * 0.4;
+        if (dev.assignedRxChannels > 0U && dev.rxCenter > 0U &&
+            (static_cast<double>(rxMin) < static_cast<double>(dev.rxCenter) - halfSpan ||
+             static_cast<double>(rxMax) > static_cast<double>(dev.rxCenter) + halfSpan)) {
+            ::LogError(LOG_SDR, "SDR %zu RX channels (%u - %u Hz) do not fit sampleRate %.0f around center %u Hz",
+                i, rxMin, rxMax, dev.sampleRate, dev.rxCenter);
         }
-
-        if (dev.assignedTxChannels > 0U) {
-            const uint64_t avg = (static_cast<uint64_t>(txMin) + static_cast<uint64_t>(txMax)) / 2ULL;
-            dev.txCenter = applyCenterOffsetHz(avg, dev.txCenterOffsetHz);
-        }
-
-        if (m_debug && (dev.rxCenterOffsetHz != 0 || dev.txCenterOffsetHz != 0)) {
-            ::LogInfoEx(LOG_SDR, "SDR %zu center offsets, rx = %d Hz, tx = %d Hz", i, dev.rxCenterOffsetHz, dev.txCenterOffsetHz);
+        // same check for TX
+        if (dev.assignedTxChannels > 0U && dev.txCenter > 0U &&
+            (static_cast<double>(txMin) < static_cast<double>(dev.txCenter) - halfSpan ||
+             static_cast<double>(txMax) > static_cast<double>(dev.txCenter) + halfSpan)) {
+            ::LogError(LOG_SDR, "SDR %zu TX channels (%u - %u Hz) do not fit sampleRate %.0f around center %u Hz",
+                i, txMin, txMax, dev.sampleRate, dev.txCenter);
         }
     }
 }
@@ -1354,8 +1436,11 @@ void RadioManager::startRadios()
             runtime.source->set_freq_corr(dev.freqCorrPpm);
             if (!dev.rxAntenna.empty())
                 runtime.source->set_antenna(dev.rxAntenna);
-            if (dev.rxCenter > 0U)
+            if (dev.rxCenter > 0U) {
                 runtime.source->set_center_freq(static_cast<double>(dev.rxCenter));
+                runtime.appliedRxCenter = dev.rxCenter;
+            }
+                
 
             gr::basic_block_sptr rxStreamFanout = runtime.source;
             if (iqTapEnabled) {
@@ -1437,8 +1522,10 @@ void RadioManager::startRadios()
             runtime.sink->set_freq_corr(dev.freqCorrPpm);
             if (!dev.txAntenna.empty())
                 runtime.sink->set_antenna(dev.txAntenna);
-            if (dev.txCenter > 0U)
+            if (dev.txCenter > 0U) {
                 runtime.sink->set_center_freq(static_cast<double>(dev.txCenter));
+                runtime.appliedTxCenter = dev.txCenter;
+            }
 
             std::vector<gr::basic_block_sptr> carrierOutputs;
 
@@ -1531,19 +1618,25 @@ void RadioManager::startRadios()
 
         m_runtime->devices[i] = std::move(runtime);
     }
-
-    applyRetune();
 }
 
 /* Helper to stop the GNU Radio flowgraphs for all SDR devices. */
 
 void RadioManager::stopRadios()
 {
+    // Stop the runtime, and m_runtime gets set to null afterwards
+    stopRuntime(std::move(m_runtime));
+}
+
+/* Helper for stopping the individual devices, called from stopRadios() */
+
+void RadioManager::stopRuntime(std::unique_ptr<RuntimeContext> runtime)
+{
     if (!m_runtime)
         return;
 
     // for each device, if its flowgraph is running, stop it and clear all associated blocks and state to release resources
-    for (auto& it : m_runtime->devices) {
+    for (auto& it : runtime->devices) {
         RuntimeContext::DeviceRuntime& dev = it.second;
         if (dev.started && dev.tb) {
             try {
@@ -1571,15 +1664,18 @@ void RadioManager::stopRadios()
     #endif
 }
 
-/* Helper to apply retuning of the SDR devices based on any changes to the channel frequencies. */
+/* Helper to build a batch of retune operations to be performed during the periodic status updates */
 
-void RadioManager::applyRetune()
+std::unique_ptr<RetuneBatch> RadioManager::buildRetuneBatch(bool includeCenters)
 {
+    // Do nothing if we don't have an active runtime
     if (!m_runtime)
-        return;
+        return nullptr;
 
-    // for each device, if it has an active flowgraph, update the center frequencies of the source and sink blocks as well as the
-    // frequency translation and rotation blocks for each assigned channel to reflect any changes to the channel frequencies
+    // Start a new batch
+    auto batch = std::make_unique<RetuneBatch>();
+
+    // Iterate over each device
     for (size_t i = 0U; i < m_devices.size(); ++i) {
         auto rtIt = m_runtime->devices.find(i);
         if (rtIt == m_runtime->devices.end())
@@ -1588,35 +1684,64 @@ void RadioManager::applyRetune()
         RuntimeContext::DeviceRuntime& rt = rtIt->second;
         const DeviceState& dev = m_devices[i];
 
-        if (rt.source && dev.rxCenter > 0U)
-            rt.source->set_center_freq(static_cast<double>(dev.rxCenter));
+        // If we're retuning center frequencies, check if they've changed
+        if (includeCenters) {
+            if (rt.source && dev.rxCenter > 0U && dev.rxCenter != rt.appliedRxCenter) {
+                batch->sources.emplace_back(rt.source, static_cast<double>(dev.rxCenter));
+                rt.appliedRxCenter = dev.rxCenter;
+            }
+            if (rt.sink && dev.txCenter > 0U && dev.txCenter != rt.appliedTxCenter) {
+                batch->sinks.emplace_back(rt.sink, static_cast<double>(dev.txCenter));
+                rt.appliedTxCenter = dev.txCenter;
+            }
+        }
 
-        if (rt.sink && dev.txCenter > 0U)
-            rt.sink->set_center_freq(static_cast<double>(dev.txCenter));
-
-        // for each assigned channel, compute the new frequency offset from the device center and update the frequency 
-        // translation and rotation blocks accordingly
+        // Iterate over each channel and see if the channel frequencies need to be updated
         for (auto& chIt : rt.channels) {
-            const uint8_t modemId = chIt.first;
-            RuntimeContext::ChannelRuntime& chRt = chIt.second;
-
-            auto stateIt = m_channels.find(modemId);
+            auto stateIt = m_channels.find(chIt.first);
             if (stateIt == m_channels.end())
                 continue;
 
             const ChannelState& ch = stateIt->second;
+            RuntimeContext::ChannelRuntime& chRt = chIt.second;
 
             if (chRt.rxXlate) {
-                const double offsetHz = static_cast<double>(ch.rxFreq) - static_cast<double>(dev.rxCenter) - static_cast<double>(ch.rxHostFreqOffsetCompHz) - static_cast<double>(ch.rxAfcOffsetHz);
-                chRt.rxXlate->set_center_freq(offsetHz);
+                const double offsetHz = static_cast<double>(ch.rxFreq) - static_cast<double>(dev.rxCenter) -
+                    static_cast<double>(ch.rxAfcOffsetHz);
+                batch->xlates.emplace_back(chRt.rxXlate, offsetHz);
             }
-
             if (chRt.txRotator) {
                 const double offsetHz = static_cast<double>(ch.txFreq) - static_cast<double>(dev.txCenter);
-                chRt.txRotator->set_phase_inc(safePhaseInc(offsetHz, dev.sampleRate));
+                batch->rotators.emplace_back(chRt.txRotator, safePhaseInc(offsetHz, dev.sampleRate));
             }
         }
     }
+
+    return batch;
+}
+
+/* Helper for AFC-specific retuning, called from the status update thread */
+
+void RadioManager::applyAfcRetune()
+{
+    std::lock_guard<std::mutex> returnGuard(m_retuneLock);
+    std::unique_ptr<RetuneBatch> batch;
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        bool dirty = false;
+        for (auto& it : m_channels) {
+            if (it.second.afcDirty) {
+                it.second.afcDirty = false;
+                dirty = true;
+            }
+        }
+
+        if (dirty)
+            batch = buildRetuneBatch(false);
+    }
+
+    if (batch)
+        runRetuneBatch(*batch);
 }
 
 /* Helper to start the radio status publisher thread.*/
@@ -1661,6 +1786,7 @@ void RadioManager::startRadioStatusPublisher()
     m_statusThread = std::thread([this]() {
         while (!m_statusThreadStop.load()) {
             publishRadioStatus();
+            applyAfcRetune();
             std::this_thread::sleep_for(std::chrono::milliseconds(STATUS_PUBLISH_INTERVAL_MS));
         }
     });
