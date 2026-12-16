@@ -304,6 +304,17 @@ double safePhaseInc(double frequencyHz, double sampleRate)
 }
 
 /**
+ * @brief Apply a PPM correction to a frequency in Hz
+ * @param frequencyHz the frequency to correct
+ * @param ppm the parts-per-million value to correct by
+ * @returns the corrected frequency in Hz
+ */
+static double applyFreqCorrPpm(double frequencyHz, double ppm)
+{
+    return frequencyHz * (1.0 + (ppm * 1.0e-6));
+}
+
+/**
  * @brief Safely converts a floating-point sample rate to an unsigned integer, returning a fallback value for 
  * non-positive rates.
  * @param rate Sample rate in samples per second.
@@ -1433,11 +1444,12 @@ void RadioManager::startRadios()
             }
             runtime.source->set_bandwidth(dev.rxBw);
             runtime.source->set_gain(dev.rxGain);
-            runtime.source->set_freq_corr(dev.freqCorrPpm);
+            //runtime.source->set_freq_corr(dev.freqCorrPpm);   // Some SDRs ignore this call, so we do the correction "manually"
             if (!dev.rxAntenna.empty())
                 runtime.source->set_antenna(dev.rxAntenna);
             if (dev.rxCenter > 0U) {
-                runtime.source->set_center_freq(static_cast<double>(dev.rxCenter));
+                // We apply PPM correction here
+                runtime.source->set_center_freq(applyFreqCorrPpm(static_cast<double>(dev.rxCenter), dev.freqCorrPpm));
                 runtime.appliedRxCenter = dev.rxCenter;
             }
                 
@@ -1519,11 +1531,12 @@ void RadioManager::startRadios()
             }
             runtime.sink->set_bandwidth(dev.txBw);
             runtime.sink->set_gain(dev.txGain);
-            runtime.sink->set_freq_corr(dev.freqCorrPpm);
+            //runtime.sink->set_freq_corr(dev.freqCorrPpm); // commented out, same reason as RX above
             if (!dev.txAntenna.empty())
                 runtime.sink->set_antenna(dev.txAntenna);
             if (dev.txCenter > 0U) {
-                runtime.sink->set_center_freq(static_cast<double>(dev.txCenter));
+                // PPM correction here
+                runtime.sink->set_center_freq(applyFreqCorrPpm(static_cast<double>(dev.txCenter), dev.freqCorrPpm));
                 runtime.appliedTxCenter = dev.txCenter;
             }
 
@@ -1684,14 +1697,14 @@ std::unique_ptr<RetuneBatch> RadioManager::buildRetuneBatch(bool includeCenters)
         RuntimeContext::DeviceRuntime& rt = rtIt->second;
         const DeviceState& dev = m_devices[i];
 
-        // If we're retuning center frequencies, check if they've changed
+        // If we're retuning center frequencies, check if they've changed. We also apply PPM correction here
         if (includeCenters) {
             if (rt.source && dev.rxCenter > 0U && dev.rxCenter != rt.appliedRxCenter) {
-                batch->sources.emplace_back(rt.source, static_cast<double>(dev.rxCenter));
+                batch->sources.emplace_back(rt.source, applyFreqCorrPpm(static_cast<double>(dev.rxCenter), dev.freqCorrPpm));
                 rt.appliedRxCenter = dev.rxCenter;
             }
             if (rt.sink && dev.txCenter > 0U && dev.txCenter != rt.appliedTxCenter) {
-                batch->sinks.emplace_back(rt.sink, static_cast<double>(dev.txCenter));
+                batch->sinks.emplace_back(rt.sink, applyFreqCorrPpm(static_cast<double>(dev.txCenter), dev.freqCorrPpm));
                 rt.appliedTxCenter = dev.txCenter;
             }
         }

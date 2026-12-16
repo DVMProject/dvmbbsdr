@@ -231,7 +231,8 @@ void IO::start()
 
     m_started = true;
 
-    m_lastHostPollMs = monotonicMs();
+    // W3AXL - commented this out so the watchdog doesn't start until the first frame is handled
+    //m_lastHostPollMs = monotonicMs();
 
     setMode();
 }
@@ -763,6 +764,7 @@ bool IO::hasLockout() const
 void IO::resetWatchdog()
 {
     m_watchdog = 0U;
+    m_lastHostPollMs = monotonicMs();
 }
 
 /* */

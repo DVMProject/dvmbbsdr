@@ -106,9 +106,16 @@ namespace p25
          */
         uint8_t getSpace() const;
 
+        /**
+         * @brief Helper to get how much space the ring buffer has, in 16-byte blocks.
+         * @returns uint8_t Free space in 16-byte blocks (522 bytes max = 32 blocks).
+         */
+        uint8_t getSpaceBlocks() const;
+
     private:
         modem::Modem* m_modem;
         modem::SerialBuffer m_fifo;
+        modem::SerialBuffer m_priFifo;
 
         P25TXSTATE m_state;
 
@@ -128,6 +135,11 @@ namespace p25
 
         int8_t m_symLevel3Adj;
         int8_t m_symLevel1Adj;
+
+        /**
+         * @brief Helper to return the total number of bytes queued in the TX fifos
+         */
+        uint32_t queuedBytes() const { return (uint32_t)m_fifo.getData() + (uint32_t)m_priFifo.getData(); }
 
         /**
          * @brief Helper to generate data.

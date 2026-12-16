@@ -10,8 +10,10 @@
  *
  */
 #include "p25/P25TX.h"
+#include "modem/SerialBuffer.h"
 #include "p25/P25Defines.h"
 #include "modem/Modem.h"
+#include "common/Log.h"
 
 using namespace p25;
 
@@ -59,6 +61,7 @@ const q15_t P25_LEVELD = -1220;
 P25TX::P25TX(modem::Modem* modem) :
     m_modem(modem),
     m_fifo(P25_TX_BUFFER_LEN),
+    m_priFifo(256U),
     m_state(P25TXSTATE_NORMAL),
     m_modFilter(),
     m_lpFilter(),
@@ -90,7 +93,7 @@ P25TX::P25TX(modem::Modem* modem) :
 
 void P25TX::process()
 {
-    if (m_fifo.getData() == 0U && m_poLen == 0U && m_tailCnt > 0U &&
+    if (queuedBytes() == 0U && m_poLen == 0U && m_tailCnt > 0U &&
         m_state != P25TXSTATE_CAL) {
         // transmit silence until the hang timer has expired
         uint16_t space = m_modem->m_io.getSpace();
@@ -103,13 +106,13 @@ void P25TX::process()
 
             if (m_tailCnt == 0U)
                 return;
-            if (m_fifo.getData() > 0U) {
+            if (queuedBytes() > 0U) {
                 m_tailCnt = 0U;
                 return;
             }
         }
 
-        if (m_fifo.getData() == 0U && m_poLen == 0U)
+        if (queuedBytes() == 0U && m_poLen == 0U)
             return;
     }
 
@@ -119,7 +122,7 @@ void P25TX::process()
             createCal();
         }
         else {
-            if (m_fifo.getData() == 0U)
+            if (queuedBytes() == 0U)
                 return;
 
             createData();
@@ -157,24 +160,29 @@ uint8_t P25TX::writeData(const uint8_t* data, uint16_t length)
     if (length < (P25_TDU_FRAME_LENGTH_BYTES + 1U))
         return RSN_ILLEGAL_LENGTH;
 
-    uint16_t space = m_fifo.getSpace();
+    // Check if this data needs priority handling
+    const bool priority = (length == (P25_TSDU_FRAME_LENGTH_BYTES + 1U));
+    // If it does, select the priority FIFO
+    modem::SerialBuffer& fifo = priority ? m_priFifo : m_fifo;
+
+    uint16_t space = fifo.getSpace();
     m_modem->writeDebug("P25TX::writeData() dataLength/fifoLength", length, space);
     if (space < length) {
-        m_fifo.reset();
+        fifo.reset();
         return RSN_RINGBUFF_FULL;
     }
 
     if (length <= 255U) {
-        m_fifo.put(DVM_SHORT_FRAME_START);
-        m_fifo.put(length - 1U);
+        fifo.put(DVM_SHORT_FRAME_START);
+        fifo.put(length - 1U);
     } else {
-        m_fifo.put(DVM_LONG_FRAME_START);
-        m_fifo.put(((length - 1U) >> 8U) & 0xFFU);
-        m_fifo.put((length - 1U) & 0xFFU);
+        fifo.put(DVM_LONG_FRAME_START);
+        fifo.put(((length - 1U) >> 8U) & 0xFFU);
+        fifo.put((length - 1U) & 0xFFU);
     }
 
     for (uint16_t i = 0U; i < (length - 1U); i++)
-        m_fifo.put(data[i + 1U]);
+        fifo.put(data[i + 1U]);
 
     return RSN_OK;
 }
@@ -184,6 +192,7 @@ uint8_t P25TX::writeData(const uint8_t* data, uint16_t length)
 void P25TX::clear()
 {
     m_fifo.reset();
+    m_priFifo.reset();
 }
 
 /* Sets the FDMA preamble count. */
@@ -243,6 +252,7 @@ void P25TX::setCal(bool start)
 void P25TX::resizeBuffer(uint16_t size)
 {
     m_fifo.reset();
+    m_priFifo.reset();
     m_fifo.reinitialize(size);
 }
 
@@ -251,6 +261,13 @@ void P25TX::resizeBuffer(uint16_t size)
 uint8_t P25TX::getSpace() const
 {
     return m_fifo.getSpace() / P25_LDU_FRAME_LENGTH_BYTES;
+}
+
+/* Helper to get how much space the ring buffer has, in 16-byte blocks */
+
+uint8_t P25TX::getSpaceBlocks() const
+{
+    return (uint8_t)(m_fifo.getSpace() / 16U);
 }
 
 // ---------------------------------------------------------------------------
@@ -266,20 +283,22 @@ void P25TX::createData()
             m_poBuffer[m_poLen++] = P25_START_SYNC;
     }
     else {
-        uint8_t frameType = m_fifo.get();
+        // Read priority FIFO first if it has data
+        modem::SerialBuffer& src = (m_priFifo.getData() > 0U) ? m_priFifo : m_fifo;
+        uint8_t frameType = src.get();
         uint16_t length = 0U;
         switch (frameType) {
         case DVM_SHORT_FRAME_START:
-            length = m_fifo.get();
+            length = src.get();
             break;
         case DVM_LONG_FRAME_START:
-            length = ((m_fifo.get() & 0xFFU) << 8) + (m_fifo.get());
+            length = ((src.get() & 0xFFU) << 8) + (src.get());
             break;
         }
 
         m_modem->writeDebug("P25TX::createData() dataLength/fifoSpace", length, m_fifo.getSpace());
         for (uint16_t i = 0U; i < length; i++) {
-            m_poBuffer[m_poLen++] = m_fifo.get();
+            m_poBuffer[m_poLen++] = src.get();
         }
     }
 

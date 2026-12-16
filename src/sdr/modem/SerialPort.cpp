@@ -120,6 +120,9 @@ void SerialPort::process()
                 if (m_modem->m_debug)
                     Utils::dump(1U, "SerialPort::process() RX frame", m_buffer, m_ptr);
 
+                // a complete frame resets the watchdog
+                m_modem->m_io.resetWatchdog();
+
                 // DEBUG4("m_buffer [b0 - b2]", m_buffer[0], m_buffer[1], m_buffer[2]);
                 // DEBUG4("m_buffer [b3 - b5]", m_buffer[3], m_buffer[4], m_buffer[5]);
 
@@ -950,8 +953,10 @@ void SerialPort::getStatus()
 
     reply[9U] = 0U;
 
-    if (m_modem->m_p25Enable)
-        reply[10U] = m_modem->m_p25TX.getSpace();
+    if (m_modem->m_p25Enable) {
+        reply[3U] |= 0x80U;   // tell the host P25 space is in 16-byte blocks
+        reply[10U] = m_modem->m_p25TX.getSpaceBlocks();
+    }
     else
         reply[10U] = 0U;
 
