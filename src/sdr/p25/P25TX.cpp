@@ -13,7 +13,6 @@
 #include "modem/SerialBuffer.h"
 #include "p25/P25Defines.h"
 #include "modem/Modem.h"
-#include "common/Log.h"
 
 using namespace p25;
 
