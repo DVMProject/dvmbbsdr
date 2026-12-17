@@ -20,7 +20,7 @@ using namespace p25;
 // ---------------------------------------------------------------------------
 
 //const q15_t SCALING_FACTOR = 18750;      // Q15(0.57)
-const q15_t SCALING_FACTOR = 13107;      // Q15(0.40), changed to improve VP8000 decode, may change back or meet in the middle if other radios have issues
+const q15_t SCALING_FACTOR = 14745;      // Q15(0.45), changed to improve VP8000 decode, may change back or meet in the middle if other radios have issues
 
 const uint8_t MAX_SYNC_SYMBOLS_ERRS = 2U;
 const uint8_t MAX_SYNC_BYTES_START_ERRS = 2U;

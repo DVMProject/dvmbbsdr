@@ -107,3 +107,6 @@ config.yml
 
 # Log directory
 logs/
+
+# Tar.gz archives
+*.tar.gz
