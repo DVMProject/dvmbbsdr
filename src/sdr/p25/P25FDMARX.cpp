@@ -564,19 +564,28 @@ int8_t P25FDMARX::slice(float y) const
 
 bool P25FDMARX::decodeNid()
 {
-    // Gather the 64 NID bits from symbols 24..56. Symbol 35 is a status symbol and is not part of the NID.
+    // Gather the 64 NID bits from symbols 24..56. Symbol 35 is a status symbol and is not part of the NID. Each symbol is
+    // two bits, and each bit also gets a soft confidence so that a marginal symbol counts for less than a clean one.
     uint64_t rx = 0U;
+    float soft[64];
+    uint32_t n = 0U;
     for (uint32_t k = P25_SYNC_LENGTH_SYMBOLS; k <= 56U; k++) {
         if (k == 35U)
             continue;
+
         rx = (rx << 2U) | dibit(slice(m_y[k]));
+
+        // u is the symbol position scaled so that the outer levels are +/-1 and the inner levels +/-1/3. Table 9-1:
+        // the first bit is 1 for a negative symbol, the second bit is 1 for an outer symbol. Positive soft = bit is 1.
+        const float u = (m_amp > 0.0f) ? ((m_y[k] - m_centre) / m_amp) : 0.0f;
+        soft[n++] = -u;
+        soft[n++] = std::fabs(u) - (2.0f / 3.0f);
     }
 
     // the 64th bit is an overall parity bit; the BCH code protects the first 63
     rx >>= 1U;
 
-    // a minimum distance match against the codewords we would accept corrects up to 11 bit errors, and with
-    // a known NAC there are so few candidates that false matches on noise are about one in a million
+    // Hard decision: a minimum distance match against the codewords we would accept corrects up to 11 bit errors.
     uint8_t limit = m_maxNidErrs;
     if (m_nac == 0xF7EU)
         limit = std::min<uint8_t>(limit, 7U);
@@ -591,12 +600,51 @@ bool P25FDMARX::decodeNid()
         }
     }
 
-    if (best == nullptr || bestErrs > limit)
+    if (best != nullptr && bestErrs <= limit) {
+        m_duid = best->duid;
+        m_frameNac = best->nac;
+        m_nidErrs = bestErrs;
+        return true;
+    }
+
+    // Soft decision: with this few candidates a correlation against each codeword is close to maximum likelihood decoding and
+    // recovers frames that are a few bits beyond what the hard decision can correct. Accept only a candidate that stands well
+    // clear of what noise would produce.
+    double energy = 0.0;
+    for (uint32_t i = 0U; i < 63U; i++)
+        energy += static_cast<double>(soft[i]) * static_cast<double>(soft[i]);
+
+    if (energy <= 0.0)
         return false;
 
-    m_duid = best->duid;
-    m_frameNac = best->nac;
-    m_nidErrs = bestErrs;
+    double bestMetric = -1.0e30, secondMetric = -1.0e30;
+    const NidCandidate* softBest = nullptr;
+    for (const NidCandidate& c : m_nidCandidates) {
+        double m = 0.0;
+        for (uint32_t i = 0U; i < 63U; i++)
+            m += ((c.codeword >> (62U - i)) & 1ULL) ? soft[i] : -soft[i];
+
+        if (m > bestMetric) {
+            secondMetric = bestMetric;
+            bestMetric = m;
+            softBest = &c;
+        }
+        else if (m > secondMetric) {
+            secondMetric = m;
+        }
+    }
+
+    // The correlation of random bits with a codeword has a spread of sqrt(energy). A wildcard NAC compares against 4096 times as many
+    // codewords so it must stand further out.
+    const double z = bestMetric / std::sqrt(energy);
+    const double zMin = (m_nac == 0xF7EU) ? 5.5 : 3.8;
+    const double margin = (bestMetric - secondMetric) / std::sqrt(energy);
+    if (softBest == nullptr || z < zMin || margin < 1.5)
+        return false;
+
+    m_duid = softBest->duid;
+    m_frameNac = softBest->nac;
+    m_nidErrs = static_cast<uint8_t>(__builtin_popcountll(rx ^ softBest->codeword));
     return true;
 }
 
