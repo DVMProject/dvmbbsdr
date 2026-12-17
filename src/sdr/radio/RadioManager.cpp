@@ -646,6 +646,97 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+//  Class Definition
+// ---------------------------------------------------------------------------
+
+// Threshold of an absolute sample amplitude above which we trigger a clipping alert
+static const float RX_CLIP_THRESHOLD = 0.98f;
+// How often we measure for/report RX clipping
+static const double RX_CLIP_REPORT_SEC = 1.0;
+
+/**
+ * @brief GNU Radio sink that detects clipped samples in the IQ stream
+ */
+class RxClipDetector final : public gr::sync_block {
+public:
+    using sptr = std::shared_ptr<RxClipDetector>;
+
+    static sptr make(size_t deviceIdx, double sampleRate, bool debug)
+    {
+        return std::make_shared<RxClipDetector>(deviceIdx, sampleRate, debug);
+    }
+
+    RxClipDetector(size_t deviceIdx, double sampleRate, bool debug) :
+        gr::sync_block("dvmbbsdr_rx_clip_detector",
+            gr::io_signature::make(1, 1, sizeof(gr_complex)),
+            gr::io_signature::make(0, 0, 0)),
+        m_deviceIdx(deviceIdx),
+        m_windowSamples(static_cast<uint64_t>(sampleRate * RX_CLIP_REPORT_SEC)),
+        m_debug(debug),
+        m_samples(0U),
+        m_clipped(0U),
+        m_peak(0.0f),
+        m_clipping(false)
+    {
+        /* stub */
+    }
+
+    int work(int noutput_items, gr_vector_const_void_star& input_items, gr_vector_void_star&) override
+    {
+        const gr_complex* in = reinterpret_cast<const gr_complex*>(input_items[0]);
+        if (in == nullptr || noutput_items <= 0)
+            return noutput_items;
+
+        for (int i = 0; i < noutput_items; i++) {
+            const float m = std::max(std::fabs(in[i].real()), std::fabs(in[i].imag()));
+            if (m > m_peak)
+                m_peak = m;
+            if (m >= RX_CLIP_THRESHOLD)
+                m_clipped++;
+        }
+
+        m_samples += static_cast<uint64_t>(noutput_items);
+        if (m_samples >= m_windowSamples)
+            report();
+
+        return noutput_items;
+    }
+
+private:
+    size_t m_deviceIdx;
+    uint64_t m_windowSamples;
+    bool m_debug;
+
+    uint64_t m_samples;     // samples seen in the current window
+    uint64_t m_clipped;     // samples at/above the clip threshold in the current window
+    float m_peak;           // largest |I| or |Q| seen in the current window
+    bool m_clipping;        // whether the previous window was clipping
+
+    void report()
+    {
+        const double peakDb = (m_peak > 0.0f) ? 20.0 * std::log10(static_cast<double>(m_peak)) : -120.0;
+        const bool clipping = (m_clipped > 0U);
+
+        if (clipping) {
+            ::LogWarning(LOG_SDR, "SDR %zu RX CLIPPING (peak %.1f dBFS) in the last %.0f s, reduce rxGain",
+                m_deviceIdx, static_cast<unsigned long long>(m_clipped), static_cast<unsigned long long>(m_samples),
+                static_cast<double>(RX_CLIP_THRESHOLD) * 100.0, peakDb, RX_CLIP_REPORT_SEC);
+        }
+        else if (m_clipping) {
+            ::LogInfoEx(LOG_SDR, "SDR %zu RX clipping cleared (peak %.1f dBFS)", m_deviceIdx, peakDb);
+        }
+        else if (m_debug) {
+            ::LogInfoEx(LOG_SDR, "SDR %zu RX level, peak %.1f dBFS", m_deviceIdx, peakDb);
+        }
+
+        m_clipping = clipping;
+        m_samples = 0U;
+        m_clipped = 0U;
+        m_peak = 0.0f;
+    }
+};
+
+// ---------------------------------------------------------------------------
 //  Structure Definition
 // ---------------------------------------------------------------------------
 
@@ -1461,6 +1552,11 @@ void RadioManager::startRadios()
                 runtime.keepAlive.push_back(widebandTap);
                 rxStreamFanout = widebandTap;
             }
+
+            // Wire in the RX clip detector
+            auto clipDet = RxClipDetector::make(i, dev.sampleRate, m_debug);
+            runtime.tb->connect(rxStreamFanout, 0, clipDet, 0);
+            runtime.keepAlive.push_back(clipDet);
 
             const unsigned decim = std::max(1U, asUnsignedRate(dev.sampleRate / CHANNELIZER_TARGET_RATE, 1U));
             const double chanRate = dev.sampleRate / static_cast<double>(decim);
