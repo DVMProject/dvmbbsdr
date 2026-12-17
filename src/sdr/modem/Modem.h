@@ -26,6 +26,7 @@
 #include "dmr/CalDMR.h"
 
 #include "p25/P25RX.h"
+#include "p25/P25FDMARX.h"
 #include "p25/P25TX.h"
 #include "p25/CalP25.h"
 
@@ -71,10 +72,11 @@ namespace modem
          * @param port The PTY port for this virtual modem.
          * @param id Numerical identifier for this virtual modem.
          * @param ptyPort String for the PTY port for this modem.
+         * @param legacyMode whether to use the legacy TX/RX chains or the new ones
          * @param verbose Flag indicating whether air interface modem verbose is enabled.
          * @param debug Flag indicating whether air interface modem debug is enabled.
          */
-        Modem(port::IModemPort* port, uint8_t id, std::string ptyPort, bool verbose, bool debug);
+        Modem(port::IModemPort* port, uint8_t id, std::string ptyPort, bool legacyMode, bool verbose, bool debug);
         /**
          * @brief Finalizes a new instance of the Modem class.
          */
@@ -151,6 +153,8 @@ namespace modem
 
         DVM_STATE m_modemState;
 
+        bool m_legacyMode;
+
         bool m_dmrEnable;
         bool m_p25Enable;
         bool m_nxdnEnable;
@@ -188,6 +192,7 @@ namespace modem
         friend class p25::P25RX;
         friend class p25::P25TX;
         p25::P25RX m_p25RX;
+        p25::P25FDMARX m_p25FDMARX;
         p25::P25TX m_p25TX;
 
         /* NXDN */
@@ -238,10 +243,11 @@ namespace modem
          * @param samples Pointer to received sample array.
          * @param control Pointer to aligned per-sample control marks.
          * @param rssi Pointer to received per-sample RSSI values.
+         * @param iq Pointer to received raw IQ samples
          * @param maxSamples maximum number of samples to read
          * @return int Number of samples read.
          */
-        int readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi, size_t maxSamples);
+        int readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi, std::complex<float>*& iq, size_t maxSamples);
         /**
          * @brief Queue RF input samples for IQ modulation/transmit shim.
          * @param samples Buffer containing samples.

@@ -304,6 +304,9 @@ bool SDR::createModems()
             std::string uartPort = modemProtocol["port"].as<std::string>();
             uint32_t uartSpeed = modemProtocol["speed"].as<uint32_t>(115200);
 
+            yaml::Node modemRadio = modemConf["radio"];
+            bool legacyMode = modemRadio["legacyMode"].as<bool>(false);
+
             bool trace = m_trace;
             bool debug = m_debug;
 
@@ -356,7 +359,7 @@ bool SDR::createModems()
 
             modemPort = new port::PseudoPTYPort(uartPort, serialSpeed, false);
 
-            Modem* modem = new Modem(modemPort, (uint8_t)i, uartPort, trace, debug);
+            Modem* modem = new Modem(modemPort, (uint8_t)i, uartPort, legacyMode, trace, debug);
 
             bool ret = modem->open();
             if (!ret) {

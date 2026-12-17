@@ -136,10 +136,11 @@ namespace radio
          * @param samples Pointer to popped sample vector scratch memory.
          * @param control Pointer to popped control vector scratch memory.
          * @param rssi Pointer to popped RSSI vector scratch memory.
+         * @param iq pointer to popped IQ vector scratch memory
          * @param maxSamples maximum number of samples to pop
          * @returns int Number of samples popped.
          */
-        int popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_t*& control, uint16_t*& rssi, size_t maxSamples);
+        int popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_t*& control, uint16_t*& rssi, std::complex<float>*& iq, size_t maxSamples);
 
         /**
          * @brief Helper to dequeue IQ samples from a channel's TX queue for GNU Radio.
@@ -214,6 +215,7 @@ namespace radio
             uint8_t modemId;
             int rxDevice;
             int txDevice;
+            bool legacyMode;
 
             uint32_t rxFreq;
             uint32_t txFreq;
@@ -228,10 +230,12 @@ namespace radio
             std::deque<int16_t> rxSampleQueue;
             std::deque<uint8_t> rxControlQueue;
             std::deque<uint16_t> rxRssiQueue;
+            std::deque<std::complex<float>> rxIqQueue;
 
             std::vector<int16_t> rxSampleScratch;
             std::vector<uint8_t> rxControlScratch;
             std::vector<uint16_t> rxRssiScratch;
+            std::vector<std::complex<float>> rxIqScratch;
 
             uint32_t txPhase;
             std::complex<float> prevRxIq;

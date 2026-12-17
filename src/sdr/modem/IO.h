@@ -29,6 +29,7 @@
 #include <pthread.h>
 #include <complex>
 #include <cstdint>
+#include <deque>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -251,6 +252,7 @@ namespace modem
         SampleBuffer m_rxBuffer;
         SampleBuffer m_txBuffer;
         RSSIBuffer m_rssiBuffer;
+        std::deque<std::complex<float>> m_iqBuffer;     // raw channel IQ, kept in lockstep with m_rxBuffer
 
         arm_fir_instance_q15 m_rrc_0_2_Filter;
         arm_fir_instance_q15 m_boxcar_5_Filter;

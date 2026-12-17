@@ -11,6 +11,7 @@
 #include "common/Thread.h"
 #include "common/StopWatch.h"
 #include "common/Log.h"
+#include "p25/P25FDMARX.h"
 #include "radio/RadioManager.h"
 #include "SDRMain.h"
 
@@ -22,11 +23,12 @@ using namespace modem;
 
 /* Initializes a new instance of the Modem class. */
 
-Modem::Modem(port::IModemPort* port, uint8_t id, std::string ptyPort, bool verbose, bool debug) :
+Modem::Modem(port::IModemPort* port, uint8_t id, std::string ptyPort, bool legacyMode, bool verbose, bool debug) :
     m_port(port),
     m_modemId(id + 1),
     m_modemPty(ptyPort),
     m_modemState(STATE_IDLE),
+    m_legacyMode(legacyMode),
     m_dmrEnable(true),
     m_p25Enable(true),
     m_nxdnEnable(true),
@@ -45,6 +47,7 @@ Modem::Modem(port::IModemPort* port, uint8_t id, std::string ptyPort, bool verbo
     m_dmrDMORX(this),
     m_dmrDMOTX(this),
     m_p25RX(this),
+    m_p25FDMARX(24000U),
     m_p25TX(this),
     m_nxdnRX(this),
     m_nxdnTX(this),
@@ -54,7 +57,35 @@ Modem::Modem(port::IModemPort* port, uint8_t id, std::string ptyPort, bool verbo
     m_calRSSI(this),
     m_cwIdTX(this)
 {
-    /* stub */
+    // Initialize new decoder callbacks
+    p25::P25FDMARX::Callbacks cb;
+
+    // Frame Sync callback
+    cb.onSync = [this]() {
+        m_io.setDecode(true);
+        m_io.setADCDetection(true);
+    };
+    // Frame received callback
+    cb.onFrame = [this](const uint8_t* frame, uint16_t len, const p25::P25FDMARX::FrameInfo& info) {
+        if (m_debug) {
+            ::LogDebugEx(LOG_SDR, "Modem::p25FDMARX", "Modem %u frame, duid = %X, nac = %03X, nidErrs = %u, sync = %u, rho = %.3f, amp = %.2f, ferr = %.0f Hz, evm = %.3f",
+                m_modemId, info.duid, info.nac, info.nidErrs, info.syncFound ? 1U : 0U, info.rho, info.amplitude, info.freqErrHz, info.evm);
+        }
+        m_serial.writeP25Data(frame, len);
+    };
+    // Sync lost callback
+    cb.onLost = [this]() {
+        m_io.setDecode(false);
+        m_io.setADCDetection(false);
+        m_serial.writeP25Lost();
+    };
+    // Frame end callback
+    cb.onEnd = [this]() {
+        m_io.setDecode(false);
+        m_io.setADCDetection(false);
+    };
+
+    m_p25FDMARX.setCallbacks(cb);
 }
 
 /* Finalizes a instance of the Modem class. */
@@ -238,9 +269,9 @@ void Modem::setModemTxActive(bool active)
 
 /* Read samples queued for reception. */
 
-int Modem::readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi, size_t maxSamples)
+int Modem::readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi, std::complex<float>*& iq, size_t maxSamples)
 {
-    return radio::RadioManager::instance().popChannelRxSamples(m_modemId, samples, control, rssi, maxSamples);
+    return radio::RadioManager::instance().popChannelRxSamples(m_modemId, samples, control, rssi, iq, maxSamples);
 }
 
 /* Queue RF samples for IQ modulation/transmit. */

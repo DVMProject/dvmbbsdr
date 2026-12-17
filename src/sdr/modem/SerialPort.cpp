@@ -1097,6 +1097,7 @@ uint8_t SerialPort::setConfig(const uint8_t* data, uint8_t length)
     //m_modem->m_nxdnTX.setPreambleCount(fdmaPreamble);
 
     m_modem->m_p25RX.setNAC(nac);
+    m_modem->m_p25FDMARX.setNAC(nac);
     m_modem->m_p25RX.setCorrCount(p25CorrCount);
 
     m_modem->m_dmrTX.setColorCode(colorCode);
@@ -1142,6 +1143,11 @@ uint8_t SerialPort::setMode(const uint8_t* data, uint8_t length)
 void SerialPort::setMode(DVM_STATE modemState)
 {
     ::LogInfoEx(LOG_SERIAL, "SerialPort::setMode()", "state %u -> %u", m_modem->m_modemState, modemState);
+    // Reset the decoder states
+    // TODO: rework this function to be more concise, like the below if statement
+    if (modemState != STATE_P25)
+        m_modem->m_p25FDMARX.reset();
+    // Set the new state
     switch (modemState) {
     case STATE_DMR:
         if (m_modem->m_debug)

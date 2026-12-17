@@ -333,6 +333,7 @@ void IO::process()
         q15_t raw[RX_BLOCK_SIZE];
         uint8_t control[RX_BLOCK_SIZE];
         uint16_t rssi[RX_BLOCK_SIZE];
+        std::complex<float> iq[RX_BLOCK_SIZE];
 
         // Pull the whole RX sample block under one mutex lock
         ::pthread_mutex_lock(&m_rxLock);
@@ -342,6 +343,15 @@ void IO::process()
             rssi[i] = 0U;
             m_rxBuffer.get(raw[i], control[i]);
             m_rssiBuffer.get(rssi[i]);
+            // Get IQ samples if we have them
+            if (!m_iqBuffer.empty()) {
+                iq[i] = m_iqBuffer.front();
+                m_iqBuffer.pop_front();
+            }
+            // Otherwise populate the queue with 0s
+            else {
+                iq[i] = std::complex<float>(0.0f, 0.0f);
+            }
         }
         ::pthread_mutex_unlock(&m_rxLock);
 
@@ -394,15 +404,22 @@ void IO::process()
         if (m_modem->m_modemState == STATE_IDLE) {
             /** Project 25 */
             if (m_modem->m_p25Enable) {
-                q15_t c4fmSamples[RX_BLOCK_SIZE];
-                if (m_modem->m_dcBlockerEnable) {
-                    ::arm_fir_fast_q15(&m_boxcar_5_Filter, dcSamples, c4fmSamples, RX_BLOCK_SIZE);
-                }
-                else {
-                    ::arm_fir_fast_q15(&m_boxcar_5_Filter, samples, c4fmSamples, RX_BLOCK_SIZE);
-                }
+                // Legacy demod path
+                if (m_modem->m_legacyMode) {
+                    q15_t c4fmSamples[RX_BLOCK_SIZE];
+                    if (m_modem->m_dcBlockerEnable) {
+                        ::arm_fir_fast_q15(&m_boxcar_5_Filter, dcSamples, c4fmSamples, RX_BLOCK_SIZE);
+                    }
+                    else {
+                        ::arm_fir_fast_q15(&m_boxcar_5_Filter, samples, c4fmSamples, RX_BLOCK_SIZE);
+                    }
 
-                m_modem->m_p25RX.samples(c4fmSamples, rssi, RX_BLOCK_SIZE);
+                    m_modem->m_p25RX.samples(c4fmSamples, rssi, RX_BLOCK_SIZE);
+                }
+                // New demod path
+                else {
+                    m_modem->m_p25FDMARX.process(iq, RX_BLOCK_SIZE);
+                }
             }
 
             /** Digital Mobile Radio */
@@ -463,15 +480,21 @@ void IO::process()
         else if (m_modem->m_modemState == STATE_P25) {        // P25 State
             /** Project 25 */
             if (m_modem->m_p25Enable) {
-                q15_t c4fmSamples[RX_BLOCK_SIZE];
-                if (m_modem->m_dcBlockerEnable) {
-                    ::arm_fir_fast_q15(&m_boxcar_5_Filter, dcSamples, c4fmSamples, RX_BLOCK_SIZE);
+                // Same legacy/new code paths as above
+                if (m_modem->m_legacyMode) {
+                    q15_t c4fmSamples[RX_BLOCK_SIZE];
+                    if (m_modem->m_dcBlockerEnable) {
+                        ::arm_fir_fast_q15(&m_boxcar_5_Filter, dcSamples, c4fmSamples, RX_BLOCK_SIZE);
+                    }
+                    else {
+                        ::arm_fir_fast_q15(&m_boxcar_5_Filter, samples, c4fmSamples, RX_BLOCK_SIZE);
+                    }
+
+                    m_modem->m_p25RX.samples(c4fmSamples, rssi, RX_BLOCK_SIZE);
                 }
                 else {
-                    ::arm_fir_fast_q15(&m_boxcar_5_Filter, samples, c4fmSamples, RX_BLOCK_SIZE);
+                    m_modem->m_p25FDMARX.process(iq, RX_BLOCK_SIZE);
                 }
-
-                m_modem->m_p25RX.samples(c4fmSamples, rssi, RX_BLOCK_SIZE);
             }
         }
         else if (m_modem->m_modemState == STATE_NXDN) {       // NXDN State
@@ -640,6 +663,9 @@ void IO::setParameters(bool rxInvert, bool txInvert, bool pttInvert, uint8_t rxL
     m_pttInvert = pttInvert;
     m_rxInvert = rxInvert;
     m_txInvert = txInvert;
+
+    // The legacy P25 demod inverts the modulation polarity, so we negate that in the new FDMA demod block since it doesn't
+    m_modem->m_p25FDMARX.setInvert(!rxInvert);
 
     m_rxLevel = q15_t(rxLevel * 128);
     m_cwIdTXLevel = q15_t(cwIdTXLevel * 128);
@@ -1025,6 +1051,7 @@ bool IO::interruptRx()
     int16_t* samples = nullptr;
     uint8_t* controls = nullptr;
     uint16_t* rssi = nullptr;
+    std::complex<float>* iq = nullptr;
 
     // Ensure we only pop as many samples as we can fit in the buffer
     ::pthread_mutex_lock(&m_rxLock);
@@ -1035,7 +1062,7 @@ bool IO::interruptRx()
     if (rxBufferSpace == 0U)
         return false;
 
-    int count = m_modem->readRFSamples(samples, controls, rssi, rxBufferSpace);
+    int count = m_modem->readRFSamples(samples, controls, rssi, iq, rxBufferSpace);
     if (count < 1 || samples == nullptr) {
         return false;
     }
@@ -1051,6 +1078,7 @@ bool IO::interruptRx()
         const uint16_t sampleRssi = (rssi != nullptr) ? rssi[i] : 3U;
         m_rxBuffer.put(sample, sampleControl);
         m_rssiBuffer.put(sampleRssi);
+        m_iqBuffer.push_back((iq != nullptr) ? iq[i] : std::complex<float>(0.0f, 0.0f));
     }
     ::pthread_mutex_unlock(&m_rxLock);
 

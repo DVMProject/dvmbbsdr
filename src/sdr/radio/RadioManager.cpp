@@ -946,11 +946,12 @@ void RadioManager::pushChannelTxSamples(uint8_t modemId, const int16_t* samples,
 
 /* Helper to pop samples from a channel's RX queue. */
 
-int RadioManager::popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_t*& control, uint16_t*& rssi, size_t maxSamples)
+int RadioManager::popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_t*& control, uint16_t*& rssi, std::complex<float>*& iq, size_t maxSamples)
 {
     samples = nullptr;
     control = nullptr;
     rssi = nullptr;
+    iq = nullptr;
 
     std::lock_guard<std::mutex> lock(m_lock);
     ChannelState& ch = ensureChannel(modemId);
@@ -965,6 +966,7 @@ int RadioManager::popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_
     ch.rxSampleScratch.resize(count);
     ch.rxControlScratch.resize(count);
     ch.rxRssiScratch.resize(count);
+    ch.rxIqScratch.resize(count);
 
     for (size_t i = 0U; i < count; ++i) {
         ch.rxSampleScratch[i] = ch.rxSampleQueue.front();
@@ -975,11 +977,15 @@ int RadioManager::popChannelRxSamples(uint8_t modemId, int16_t*& samples, uint8_
 
         ch.rxRssiScratch[i] = ch.rxRssiQueue.front();
         ch.rxRssiQueue.pop_front();
+
+        ch.rxIqScratch[i] = ch.rxIqQueue.front();
+        ch.rxIqQueue.pop_front();
     }
 
     samples = ch.rxSampleScratch.data();
     control = ch.rxControlScratch.data();
     rssi = ch.rxRssiScratch.data();
+    iq = ch.rxIqScratch.data();
     return static_cast<int>(count);
 }
 
@@ -1158,12 +1164,14 @@ void RadioManager::enqueueChannelRxIqSamples(uint8_t modemId, const std::complex
         ch.rxSampleQueue.push_back(sample);
         ch.rxControlQueue.push_back(alignedControl);
         ch.rxRssiQueue.push_back(rxRssi);
+        ch.rxIqQueue.push_back(iq);
     }
 
     while (ch.rxSampleQueue.size() > (MAX_CHANNEL_RX_QUEUE_BYTES / sizeof(int16_t))) {
         ch.rxSampleQueue.pop_front();
         ch.rxControlQueue.pop_front();
         ch.rxRssiQueue.pop_front();
+        ch.rxIqQueue.pop_front();
         ch.droppedRxBytes += sizeof(int16_t);
     }
 }
@@ -1232,9 +1240,11 @@ RadioManager::ChannelState& RadioManager::ensureChannel(uint8_t modemId)
     ch.rxSampleQueue.clear();
     ch.rxControlQueue.clear();
     ch.rxRssiQueue.clear();
+    ch.rxIqQueue.clear();
     ch.rxSampleScratch.clear();
     ch.rxControlScratch.clear();
     ch.rxRssiScratch.clear();
+    ch.rxIqScratch.clear();
     ch.txPhase = 0U;
     ch.prevRxIq = std::complex<float>(0.0f, 0.0f);
     ch.delayedControl.assign(CONTROL_DELAY_SAMPLES, CHANNEL_MARK_NONE);
@@ -1370,10 +1380,12 @@ bool RadioManager::parseConfig(yaml::Node& conf)
         const int sharedDevice = radioConf["device"].as<int>(0);
         const int rxDevice = radioConf["rxDevice"].as<int>(sharedDevice);
         const int txDevice = radioConf["txDevice"].as<int>(sharedDevice);
+        const bool legacyMode = radioConf["legacyMode"].as<bool>(false);
 
         ChannelState& ch = ensureChannel(modemId);
         ch.rxDevice = rxDevice;
         ch.txDevice = txDevice;
+        ch.legacyMode = legacyMode;
 
         if (ch.rxDevice < 0 || static_cast<size_t>(ch.rxDevice) >= m_devices.size()) {
             ::LogWarning(LOG_SDR, "Modem %u references invalid Rx device, remapping to 0, rxDevice = %d", modemId, ch.rxDevice);
@@ -1393,7 +1405,7 @@ bool RadioManager::parseConfig(yaml::Node& conf)
                 txDev.args.c_str());
         }
 
-        ::LogInfoEx(LOG_SDR, "Modem %u BINDING, rxDev = %d, txDev = %d", modemId, ch.rxDevice, ch.txDevice);
+        ::LogInfoEx(LOG_SDR, "Modem %u BINDING, rxDev = %d, txDev = %d, legacyMode = %s", modemId, ch.rxDevice, ch.txDevice, ch.legacyMode ? "ON" : "OFF");
     }
 
     return true;

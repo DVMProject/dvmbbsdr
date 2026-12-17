@@ -173,7 +173,6 @@ modems:
         # UART/RS232 serial port speed. (The default speed of 115200, should not be
         # changed unless the speed is also changed in the firmware of the modem.)
         speed: 115200
-
       #
       # SDR Radio
       #
@@ -183,13 +182,15 @@ modems:
         # Optional explicit split assignment. Useful when RX SDR is receive-only (for example RTL-SDR).
         #rxDevice: 0
         #txDevice: 1
+        # Whether to use legacy modulation paths
+        #legacyMode: false
+    
     - protocol:
         # UART/RS232 serial port device.
         port: /tmp/dvm1
         # UART/RS232 serial port speed. (The default speed of 115200, should not be
         # changed unless the speed is also changed in the firmware of the modem.)
         speed: 115200
-
       #
       # SDR Radio
       #
@@ -199,6 +200,8 @@ modems:
         # Optional explicit split assignment. Useful when RX SDR is receive-only (for example RTL-SDR).
         #rxDevice: 0
         #txDevice: 1
+        # Whether to use legacy modulation paths
+        #legacyMode: false
 
 #
 # System Configuration
