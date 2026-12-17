@@ -254,7 +254,7 @@ namespace modem
          * @param control Buffer containing per-sample control marks.
          * @param sampleCount Number of samples in buffers.
          */
-        void transmitRFSamples(const int16_t* samples, const uint8_t* control, size_t sampleCount);
+        void transmitRFSamples(const int16_t* samples, const uint8_t* control, size_t sampleCount, const std::complex<float>* iq = nullptr);
         /**
          * @brief get the current TX sample queue depth for this modem
          * @returns the depth of the TX sample queue

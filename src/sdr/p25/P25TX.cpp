@@ -51,6 +51,10 @@ const q15_t P25_LEVELC = -410;
 const q15_t P25_LEVELD = -1220;
 #endif
 
+// RadioManager integrates each TX sample as TX_FM_DEVIATION (550000) units of a 2^32 turn at 24 kHz:
+// 550000 / 2^32 * 24000 = 3.0733 Hz per count. The SDR modulator uses it so p25TXLevel means the same in both modes.
+static const float LEGACY_HZ_PER_COUNT = 3.0733f;
+
 // ---------------------------------------------------------------------------
 //  Public Class Members
 // ---------------------------------------------------------------------------
@@ -73,10 +77,13 @@ P25TX::P25TX(modem::Modem* modem) :
     m_txHang(P25_FIXED_TX_HANG),
     m_tailCnt(0U),
     m_symLevel3Adj(0U),
-    m_symLevel1Adj(0U)
+    m_symLevel1Adj(0U),
+    m_fdmaTX(24000U)
 {
     ::memset(m_modState, 0x00U, 16U * sizeof(q15_t));
     ::memset(m_lpState, 0x00U, 60U * sizeof(q15_t));
+
+    m_fdmaTX.setDeviationHz(P25_LEVELA * 0.5f * LEGACY_HZ_PER_COUNT);
 
     m_modFilter.L = P25_RADIO_SYMBOL_LENGTH;
     m_modFilter.phaseLength = RC_0_2_FILTER_PHASE_LEN;
@@ -237,6 +244,24 @@ void P25TX::setSymbolLvlAdj(int8_t level3Adj, int8_t level1Adj)
         m_symLevel1Adj = 0;
     if (m_symLevel1Adj < -128)
         m_symLevel1Adj = 0;
+
+    // Set level for FDMA TX
+    m_fdmaTX.setLevels(3.0f + (3.0f * m_symLevel3Adj / P25_LEVELA), 1.0f + (3.0f * m_symLevel1Adj / P25_LEVELA));
+}
+
+/* Set the TX deviation level */
+
+void P25TX::setTxLevel(uint8_t level)
+{
+    // IO::write() scales legacy samples by level / 256, so this is the deviation the legacy path gives for the same setting
+    m_fdmaTX.setDeviationHz(P25_LEVELA * (static_cast<float>(level) / 256.0f) * LEGACY_HZ_PER_COUNT);
+}
+
+/* Set TX invert on or off */
+
+void P25TX::setTxInvert(bool txInvert)
+{
+    m_fdmaTX.setInvert(!txInvert);
 }
 
 /* Helper to set the calibration state for Tx. */
@@ -325,6 +350,15 @@ void P25TX::createCal()
 
 void P25TX::writeByte(uint8_t c)
 {
+    // Generate with new FDMA IQ method if legacy is disabled
+    if (!m_modem->m_legacyMode) {
+        std::complex<float> iq[P25_RADIO_SYMBOL_LENGTH * 4U];
+        m_fdmaTX.modulateByte(c, iq);
+        m_modem->m_io.writeIq(iq, P25_RADIO_SYMBOL_LENGTH * 4U);
+        return;
+    }
+
+    // Legacy modulation below
     q15_t inBuffer[4U];
     q15_t intBuffer[P25_RADIO_SYMBOL_LENGTH * 4U];
     q15_t outBuffer[P25_RADIO_SYMBOL_LENGTH * 4U];
@@ -359,6 +393,15 @@ void P25TX::writeByte(uint8_t c)
 
 void P25TX::writeSilence()
 {
+    // New IQ FDMA mod
+    if (!m_modem->m_legacyMode) {
+        std::complex<float> iq[P25_RADIO_SYMBOL_LENGTH * 4U];
+        m_fdmaTX.modulateSilence(iq);
+        m_modem->m_io.writeIq(iq, P25_RADIO_SYMBOL_LENGTH * 4U);
+        return;
+    }
+
+    // Legacy mod
     q15_t inBuffer[4U] = { 0x00U, 0x00U, 0x00U, 0x00U };
     q15_t intBuffer[P25_RADIO_SYMBOL_LENGTH * 4U];
     q15_t outBuffer[P25_RADIO_SYMBOL_LENGTH * 4U];

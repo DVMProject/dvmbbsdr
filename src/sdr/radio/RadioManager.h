@@ -123,13 +123,23 @@ namespace radio
         void setChannelTxActive(uint8_t modemId, bool active);
 
         /**
+         * @brief Convert FM baseband audio samples to modulated IQ samples
+         * @param modemId modem ID of the channel to run the conversion on (for deviation levels)
+         * @param samples the input baseband audio samples
+         * @param iq the output IQ samples
+         * @param sampleCount number of samples to convert
+         */
+        void fmSamplesToIq(uint8_t modemId, const int16_t* samples, std::complex<float>* iq, size_t sampleCount);
+
+        /**
          * @brief Helper to push TX samples and their control flags to a channel queue.
          * @param modemId Modem ID of the channel to which the samples should be pushed.
          * @param samples Buffer containing signed 16-bit discriminator/baseband samples.
          * @param control Optional per-sample control marks. If null, MARK_NONE is assumed.
          * @param sampleCount Number of samples in the input buffers.
+         * @param iq optional IQ sample buffer if transmitting in IQ mode
          */
-        void pushChannelTxSamples(uint8_t modemId, const int16_t* samples, const uint8_t* control, size_t sampleCount);
+        void pushChannelTxSamples(uint8_t modemId, const int16_t* samples, const uint8_t* control, size_t sampleCount, const std::complex<float>* iq = nullptr);
         /**
          * @brief Helper to pop RX samples from a channel queue.
          * @param modemId Modem ID of the channel from which to pop samples.
@@ -238,6 +248,8 @@ namespace radio
             std::vector<std::complex<float>> rxIqScratch;
 
             uint32_t txPhase;
+            std::deque<std::complex<float>> txIqQueue;
+            std::complex<float> txLastIq;
             std::complex<float> prevRxIq;
             std::deque<uint8_t> delayedControl;
             uint8_t rxDiscrDecimCount;

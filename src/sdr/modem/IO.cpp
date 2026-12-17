@@ -291,11 +291,26 @@ void IO::process()
                 // Zero-pad and send the last partial frame instead of discarding it
                 if (hasStagedTx) {
                     ::pthread_mutex_lock(&m_txLock);
+                    // Pad the arrays
                     m_audioBufTx.resize(TX_FRAME_SAMPLES, 0);
                     m_controlBufTx.resize(TX_FRAME_SAMPLES, MARK_NONE);
-                    m_modem->transmitRFSamples(reinterpret_cast<const int16_t*>(m_audioBufTx.data()), m_controlBufTx.data(), TX_FRAME_SAMPLES);
+                    // new IQ padding
+                    if (!m_modem->m_legacyMode) {
+                        // we pad with an unmodulated carrier
+                        const std::complex<float> hold = m_iqBufTx.empty() ? std::complex<float>(1.0f, 0.0f) : m_iqBufTx.back();
+                        m_iqBufTx.resize(TX_FRAME_SAMPLES, hold);
+                    }
+                    // Transmit
+                    m_modem->transmitRFSamples(
+                        reinterpret_cast<const int16_t*>(m_audioBufTx.data()),
+                        m_controlBufTx.data(),
+                        TX_FRAME_SAMPLES,
+                        m_modem->m_legacyMode ? nullptr : m_iqBufTx.data()  // if we're using the new IQ modulation, send IQ data otherwise set IQ to null
+                    );
+                    // Clear the buffers
                     m_audioBufTx.clear();
                     m_controlBufTx.clear();
+                    m_iqBufTx.clear();
                     ::pthread_mutex_unlock(&m_txLock);
                 }
                 else if (m_modem->getTxQueueDepth() == 0U) {
@@ -574,12 +589,21 @@ void IO::write(DVM_STATE mode, q15_t* samples, uint16_t length, const uint8_t* c
         break;
     }
 
+    // Prepare an array for scaled samples when using the new IQ modulation
+    std::vector<int16_t> scaled;
+    if (!m_modem->m_legacyMode)
+        scaled.reserve(length);
+
     // TX ring is consumed by the dedicated TX thread; writes must be serialized
     // with reads to prevent ring index corruption under load.
     ::pthread_mutex_lock(&m_txLock);
     for (uint16_t i = 0U; i < length; i++) {
         q31_t res1 = samples[i] * txLevel;
         q15_t res2 = q15_t(__SSAT((res1 >> 15), 16));
+
+        // If we're not in legacy modulation mode, push the scaled samples right away
+        if (!m_modem->m_legacyMode)
+            scaled.push_back(res2);
 
         // Detect DAC overflow.
         if (res2 >= 4095 || res2 <= -4095)
@@ -589,6 +613,37 @@ void IO::write(DVM_STATE mode, q15_t* samples, uint16_t length, const uint8_t* c
             m_txBuffer.put(res2, MARK_NONE);
         else
             m_txBuffer.put(res2, control[i]);
+    }
+    // New IQ TX routine
+    if (!m_modem->m_legacyMode) {
+        // frequency domain samples (DMR, NXDN, CW ID): integrate to IQ so the complex lane stays in step with the ring
+        std::vector<std::complex<float>> iq(length);
+        radio::RadioManager::instance().fmSamplesToIq(m_modem->m_modemId, scaled.data(), iq.data(), length);
+        for (uint16_t i = 0U; i < length; i++)
+            m_iqTxQueue.push_back(iq[i]);
+    }
+    ::pthread_mutex_unlock(&m_txLock);
+
+    m_txLastActivityMs = monotonicMs();
+}
+
+/* Write complex IQ samples to the SDR */
+
+void IO::writeIq(const std::complex<float>* iq, uint16_t length)
+{
+    if (!m_started)
+        return;
+
+    if (m_lockout)
+        return;
+
+    setTransmit();      // no-op if already transmitting
+
+    // the int16 ring carries a placeholder per sample (pacing, free space, control marks); the complex sample travels in m_iqTxQueue
+    ::pthread_mutex_lock(&m_txLock);
+    for (uint16_t i = 0U; i < length; i++) {
+        m_txBuffer.put(0, MARK_NONE);
+        m_iqTxQueue.push_back(iq[i]);
     }
     ::pthread_mutex_unlock(&m_txLock);
 
@@ -663,6 +718,9 @@ void IO::setParameters(bool rxInvert, bool txInvert, bool pttInvert, uint8_t rxL
     m_pttInvert = pttInvert;
     m_rxInvert = rxInvert;
     m_txInvert = txInvert;
+
+    m_modem->m_p25TX.setTxLevel(p25TXLevel);
+    m_modem->m_p25TX.setTxInvert(txInvert);
 
     // The legacy P25 demod inverts the modulation polarity, so we negate that in the new FDMA demod block since it doesn't
     m_modem->m_p25FDMARX.setInvert(!rxInvert);
@@ -850,6 +908,9 @@ void IO::startInt()
     m_controlBufTx = std::vector<uint8_t>();
     m_audioBufRx = std::vector<short>();
 
+    m_iqBufTx.clear();
+    m_iqTxQueue.clear();
+
     if (::pthread_mutex_init(&m_txLock, NULL) != 0) {
         ::LogError(LOG_SDR, "Tx thread lock failed?");
         ::LogFinalise();
@@ -977,14 +1038,31 @@ void IO::interrupt()
         m_audioBufTx.push_back(static_cast<short>(sample));
         m_controlBufTx.push_back(control);
 
+        // New IQ TX routine
+        if (!m_modem->m_legacyMode) {
+            std::complex<float> iq(1.0f, 0.0f);
+            if (!m_iqTxQueue.empty()) {
+                iq = m_iqTxQueue.front();
+                m_iqTxQueue.pop_front();
+            }
+            m_iqBufTx.push_back(iq);
+        }
+
         if (m_audioBufTx.size() >= TX_FRAME_SAMPLES) {
-            m_modem->transmitRFSamples(reinterpret_cast<const int16_t*>(m_audioBufTx.data()),
-                m_controlBufTx.data(), TX_FRAME_SAMPLES);
+            m_modem->transmitRFSamples(
+                reinterpret_cast<const int16_t*>(m_audioBufTx.data()),
+                m_controlBufTx.data(), 
+                TX_FRAME_SAMPLES,
+                m_modem->m_legacyMode ? nullptr : m_iqBufTx.data()  // if we're using the new IQ modulation, send IQ data otherwise set IQ to null
+            );
 
             m_audioBufTx.erase(m_audioBufTx.begin(), m_audioBufTx.begin() + TX_FRAME_SAMPLES);
             m_controlBufTx.erase(m_controlBufTx.begin(), m_controlBufTx.begin() + TX_FRAME_SAMPLES);
+            // Clear the IQ buffer if we're in IQ mode
+            if (!m_modem->m_legacyMode)
+                m_iqBufTx.erase(m_iqBufTx.begin(), m_iqBufTx.begin() + TX_FRAME_SAMPLES);
+            // Unlock and wait while the queue is emptied to our target
             ::pthread_mutex_unlock(&m_txLock);
-            // Wait while the queue is emptied to our target
             while (!m_abort && m_modem->getTxQueueDepth() > TX_QUEUE_TARGET_SAMPLES)
                 // Sleep 1ms
                 ::usleep(1000U);

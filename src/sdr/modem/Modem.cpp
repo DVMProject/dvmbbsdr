@@ -276,9 +276,9 @@ int Modem::readRFSamples(int16_t*& samples, uint8_t*& control, uint16_t*& rssi, 
 
 /* Queue RF samples for IQ modulation/transmit. */
 
-void Modem::transmitRFSamples(const int16_t* samples, const uint8_t* control, size_t sampleCount)
+void Modem::transmitRFSamples(const int16_t* samples, const uint8_t* control, size_t sampleCount, const std::complex<float>* iq)
 {
-    radio::RadioManager::instance().pushChannelTxSamples(m_modemId, samples, control, sampleCount);
+    radio::RadioManager::instance().pushChannelTxSamples(m_modemId, samples, control, sampleCount, iq);
 }
 
 size_t Modem::getTxQueueDepth()

@@ -917,14 +917,36 @@ void RadioManager::setChannelTxActive(uint8_t modemId, bool active)
     if (ch.txActive && !active) {
         ch.txSampleQueue.clear();
         ch.txControlQueue.clear();
+        ch.txIqQueue.clear();
     }
     // Store the new state
     ch.txActive = active; 
 }
 
+/* Convert FM baseband audio samples to modulated IQ samples */
+
+void RadioManager::fmSamplesToIq(uint8_t modemId, const int16_t* samples, std::complex<float>* iq, size_t sampleCount)
+{
+    if (samples == nullptr || iq == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> lock(m_lock);
+    ChannelState& ch = ensureChannel(modemId);
+
+    for (size_t i = 0U; i < sampleCount; ++i) {
+        int16_t s = samples[i];
+        if (ch.txInvert)
+            s = static_cast<int16_t>(-s);
+
+        ch.txPhase += static_cast<uint32_t>(static_cast<int64_t>(s) * TX_FM_DEVIATION);
+        const float ph = static_cast<float>(ch.txPhase) * static_cast<float>(M_PI / 0x80000000UL);
+        iq[i] = std::polar(1.0f, ph);
+    }
+}
+
 /* Helper to push samples to a channel's TX queue. */
 
-void RadioManager::pushChannelTxSamples(uint8_t modemId, const int16_t* samples, const uint8_t* control, size_t sampleCount)
+void RadioManager::pushChannelTxSamples(uint8_t modemId, const int16_t* samples, const uint8_t* control, size_t sampleCount, const std::complex<float>* iq)
 {
     if (samples == nullptr || sampleCount == 0U)
         return;
@@ -935,11 +957,15 @@ void RadioManager::pushChannelTxSamples(uint8_t modemId, const int16_t* samples,
     for (size_t i = 0U; i < sampleCount; ++i) {
         ch.txSampleQueue.push_back(samples[i]);
         ch.txControlQueue.push_back(control != nullptr ? control[i] : CHANNEL_MARK_NONE);
+        if (iq != nullptr)
+            ch.txIqQueue.push_back(iq[i]);
     }
 
     while (ch.txSampleQueue.size() > (MAX_CHANNEL_TX_QUEUE_BYTES / sizeof(int16_t))) {
         ch.txSampleQueue.pop_front();
         ch.txControlQueue.pop_front();
+        if (!ch.txIqQueue.empty())
+            ch.txIqQueue.pop_front();
         ch.droppedTxBytes += sizeof(int16_t);
     }
 }
@@ -1002,6 +1028,7 @@ size_t RadioManager::dequeueChannelTxIqSamples(uint8_t modemId, std::complex<flo
     for (size_t i = 0U; i < sampleCount; ++i) {
         int16_t txSample = 0;
         uint8_t txControl = CHANNEL_MARK_NONE;
+        std::complex<float> txIq = ch.txLastIq;     // an underrun holds the carrier, like the zero samples of the legacy path
 
         if (!ch.txSampleQueue.empty()) {
             txSample = ch.txSampleQueue.front();
@@ -1010,12 +1037,18 @@ size_t RadioManager::dequeueChannelTxIqSamples(uint8_t modemId, std::complex<flo
             txControl = ch.txControlQueue.front();
             ch.txControlQueue.pop_front();
             ch.txInputSamples++;
+
+            if (!ch.legacyMode && !ch.txIqQueue.empty()) {
+                txIq = ch.txIqQueue.front();
+                ch.txIqQueue.pop_front();
+                ch.txLastIq = txIq;
+            }
         }
         else {
             ch.txZeroFillSamples++;
         }
 
-        if (ch.txInvert)
+        if (ch.legacyMode && ch.txInvert)
             txSample = static_cast<int16_t>(-txSample);
 
         ch.delayedControl.push_back(txControl);
@@ -1025,6 +1058,13 @@ size_t RadioManager::dequeueChannelTxIqSamples(uint8_t modemId, std::complex<flo
             ch.delayedControl.pop_front();
         }
 
+        // If we're using new IQ modulation, copy the sample and we're done
+        if (!ch.legacyMode) {
+            dst[i] = txIq;
+            continue;
+        }
+
+        // Legacy TX phase code
         ch.txPhase += static_cast<uint32_t>(static_cast<int64_t>(txSample) * TX_FM_DEVIATION);
         const float ph = static_cast<float>(ch.txPhase) * static_cast<float>(M_PI / 0x80000000UL);
         dst[i] = std::polar(1.0f, ph);
@@ -1246,6 +1286,8 @@ RadioManager::ChannelState& RadioManager::ensureChannel(uint8_t modemId)
     ch.rxRssiScratch.clear();
     ch.rxIqScratch.clear();
     ch.txPhase = 0U;
+    ch.txIqQueue.clear();
+    ch.txLastIq = std::complex<float>(1.0f, 0.0f);
     ch.prevRxIq = std::complex<float>(0.0f, 0.0f);
     ch.delayedControl.assign(CONTROL_DELAY_SAMPLES, CHANNEL_MARK_NONE);
     ch.rxDiscrDecimCount = 0U;

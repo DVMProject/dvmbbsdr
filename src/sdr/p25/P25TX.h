@@ -18,6 +18,7 @@
 #define __P25_TX_H__
 
 #include "Defines.h"
+#include "P25FDMATX.h"
 #include "modem/SerialBuffer.h"
 
 namespace p25
@@ -89,6 +90,16 @@ namespace p25
          */
         void setSymbolLvlAdj(int8_t level3Adj, int8_t level1Adj);
         /**
+         * @brief Set the TX deviation level
+         * @param level the new TX deviation level
+         */
+        void setTxLevel(uint8_t level);
+        /**
+         * @brief Set TX invert on or off
+         * @param txInvert whether to enable TX invert
+         */
+        void setTxInvert(bool txInvert);
+        /**
          * @brief Helper to set the calibration state for Tx.
          * @param start 
          */
@@ -135,6 +146,8 @@ namespace p25
 
         int8_t m_symLevel3Adj;
         int8_t m_symLevel1Adj;
+
+        P25FDMATX m_fdmaTX;
 
         /**
          * @brief Helper to return the total number of bytes queued in the TX fifos

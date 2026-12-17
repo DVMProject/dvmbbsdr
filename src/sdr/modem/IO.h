@@ -119,6 +119,13 @@ namespace modem
         void write(DVM_STATE mode, q15_t* samples, uint16_t length, const uint8_t* control = NULL);
 
         /**
+         * @brief Write complex IQ samples to the SDR
+         * @param iq the IQ samples to write
+         * @param length the length of the IQ sample array
+         */
+        void writeIq(const std::complex<float>* iq, uint16_t length);
+
+        /**
          * @brief Helper to get how much space the transmit ring buffer has for samples.
          * @returns uint16_t Amount of space in the transmit ring buffer for samples.
          */
@@ -319,6 +326,9 @@ namespace modem
         std::vector<short> m_audioBufTx;
         std::vector<uint8_t> m_controlBufTx;
         std::vector<short> m_audioBufRx;
+
+        std::deque<std::complex<float>> m_iqTxQueue;        // complex lane, in step with m_txBuffer (guarded by m_txLock)
+        std::vector<std::complex<float>> m_iqBufTx;         // staging, in step with m_audioBufTx
 
         // Keep TX asserted briefly across short production gaps to avoid PTT chatter.
         uint64_t m_txLastActivityMs;
